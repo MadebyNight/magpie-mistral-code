@@ -161,3 +161,26 @@ test('selectAutoCountingPool covers all Plan+Credits combinations', () => {
   assert.equal(flipped.windows[1].name, 'Platform API credits')
   assert.equal(flipped.windows[1].aside, undefined)
 })
+
+test('fetchBilling and usageFromBilling surface 402 subscription detail clearly', async () => {
+  const billing = await fetchBilling('k', {
+    fetch: async () => json({ detail: 'Check your subscription on https://admin.mistral.ai/subscription' }, 402),
+  })
+  assert.equal(billing.subscriptionStatus, 402)
+  assert.equal(billing.budgetStatus, 402)
+  assert.equal(billing.subscriptionDetail, 'Check your subscription on https://admin.mistral.ai/subscription')
+
+  const usage = usageFromBilling(billing, { keyType: 'unknown' })
+  assert.deepEqual(usage.windows, [])
+  assert.equal(usage.signIn, undefined)
+  assert.equal(
+    usage.error,
+    'Mistral subscription inactive (402): Check your subscription on https://admin.mistral.ai/subscription',
+  )
+
+  const noDetail = usageFromBilling(
+    { subscription: null, budget: null, subscriptionStatus: 402, budgetStatus: 402 },
+    { keyType: 'unknown' },
+  )
+  assert.equal(noDetail.error, 'Mistral subscription inactive (402); check https://admin.mistral.ai/subscription')
+})

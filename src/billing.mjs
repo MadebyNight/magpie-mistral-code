@@ -74,6 +74,26 @@ export function budgetToWindows(budget, counting = 'vibe_budget') {
  * carries its status so a 403 on /budget can be told apart from a dead
  * network, and both data fields stay null.
  */
+async function readBillingErrorDetail(response) {
+  try {
+    const text = await response.text()
+    if (!text) return ''
+    try {
+      const body = JSON.parse(text)
+      for (const field of ['detail', 'message', 'error']) {
+        if (typeof body?.[field] === 'string' && body[field].trim()) {
+          return body[field].trim().slice(0, 200)
+        }
+      }
+    } catch {
+      // plain text fallback
+    }
+    return text.trim().slice(0, 200)
+  } catch {
+    return ''
+  }
+}
+
 export async function fetchBilling(key, options = {}) {
   const base = baseUrlOf(options)
   const fetchImpl = options.fetch ?? globalThis.fetch
@@ -87,12 +107,12 @@ export async function fetchBilling(key, options = {}) {
         signal: AbortSignal.timeout(timeoutMs),
       })
       if (!response.ok) {
-        await response.body?.cancel?.().catch?.(() => {})
-        return { status: response.status, data: null }
+        const detail = await readBillingErrorDetail(response)
+        return { status: response.status, data: null, detail }
       }
-      return { status: response.status, data: await response.json().catch(() => null) }
+      return { status: response.status, data: await response.json().catch(() => null), detail: '' }
     } catch {
-      return { status: 0, data: null }
+      return { status: 0, data: null, detail: '' }
     }
   }
 
@@ -105,6 +125,8 @@ export async function fetchBilling(key, options = {}) {
     budget: budget.data,
     subscriptionStatus: subscription.status,
     budgetStatus: budget.status,
+    ...(subscription.detail ? { subscriptionDetail: subscription.detail } : {}),
+    ...(budget.detail ? { budgetDetail: budget.detail } : {}),
   }
 }
 
@@ -159,6 +181,11 @@ export function usageFromBilling(billing, info = {}, options = {}) {
     if (subStatus === 401 || budStatus === 401) {
       out.error = 'Mistral rejected the key (401); sign in again'
       out.signIn = 'expired'
+    } else if (subStatus === 402 || budStatus === 402) {
+      const detail = billing?.subscriptionDetail || billing?.budgetDetail
+      out.error = detail
+        ? `Mistral subscription inactive (402): ${detail}`
+        : 'Mistral subscription inactive (402); check https://admin.mistral.ai/subscription'
     } else if (subStatus === 0 && budStatus === 0) {
       out.error = 'Mistral billing endpoints unreachable'
     } else if ((subStatus === 0 || subStatus >= 400) && (budStatus === 0 || budStatus >= 400)) {

@@ -1,0 +1,112 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Configure git author
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Sync upstream zhuangzm/magpie-mistral-pool
+        id: sync
+        run: node scripts/sync-upstream.mjs
+
+      - name: Push synced main and tag
+        if: steps.sync.outputs.status == 'synced'
+        run: |
+          git push origin main
+          git push origin "v${{ steps.sync.outputs.new_version }}"
+
+      - name: Open or update issue on manual sync needed
+        if: steps.sync.outputs.status == 'conflict' || steps.sync.outputs.status == 'test-failed' || steps.sync.outputs.status == 'workflow-change'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYNC_STATUS: ${{ steps.sync.outputs.status }}
+          UPSTREAM_SHA: ${{ steps.sync.outputs.upstream_sha }}
+          UPSTREAM_COMMITS: ${{ steps.sync.outputs.upstream_commits }}
+          CONFLICT_FILES: ${{ steps.sync.outputs.conflict_files }}
+          CHANGED_FILES: ${{ steps.sync.outputs.changed_files }}
+          FAILURE_LOG: ${{ steps.sync.outputs.failure_log }}
+        run: |
+          node - <<'EOF'
+          const { execFileSync } = require('node:child_process')
+
+          const status = process.env.SYNC_STATUS
+          const sha = process.env.UPSTREAM_SHA
+          const commits = process.env.UPSTREAM_COMMITS || '(none)'
+          const conflictFiles = process.env.CONFLICT_FILES || ''
+          const changedFiles = process.env.CHANGED_FILES || ''
+          const failureLog = process.env.FAILURE_LOG || ''
+          const title = `Upstream sync requires manual resolution (${sha})`
+
+          const listRaw = execFileSync('gh', [
+            'issue', 'list',
+            '--state', 'open',
+            '--search', 'in:title "Upstream sync requires manual resolution"',
+            '--json', 'number,title',
+          ], { encoding: 'utf8' })
+          const openIssues = JSON.parse(listRaw)
+          if (openIssues.some((issue) => issue.title.includes(`(${sha})`))) {
+            console.log(`Open issue already exists for ${sha}; skipping duplicate.`)
+            process.exit(0)
+          }
+
+          const details = [
+            `Automated sync from \`zhuangzm/magpie-mistral-pool\` (\`${sha}\`) stopped with status **\`${status}\`**.`,
+            '',
+            '### Upstream commits',
+            '```',
+            commits,
+            '```',
+          ]
+          if (conflictFiles) {
+            details.push('', '### Conflicting files / reason', `\`${conflictFiles}\``)
+          }
+          if (changedFiles) {
+            details.push('', '### Workflow files changed upstream', `\`${changedFiles}\``)
+          }
+          if (failureLog) {
+            details.push('', '### Verification failure log', '```', failureLog, '```')
+          }
+          details.push(
+            '',
+            '### Manual merge commands',
+            '```sh',
+            'git fetch upstream main --no-tags',
+            'git merge upstream/main',
+            'node --test',
+            '```',
+          )
+          const body = details.join('\n')
+
+          if (openIssues.length > 0) {
+            const num = String(openIssues[0].number)
+            execFileSync('gh', ['issue', 'edit', num, '--title', title], { stdio: 'inherit' })
+            execFileSync('gh', ['issue', 'comment', num, '--body', body], { stdio: 'inherit' })
+          } else {
+            execFileSync('gh', ['issue', 'create', '--title', title, '--body', body], { stdio: 'inherit' })
+          }
+          EOF
