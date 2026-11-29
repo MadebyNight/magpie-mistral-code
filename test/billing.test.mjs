@@ -4,8 +4,11 @@ import assert from 'node:assert/strict'
 import {
   budgetToWindows,
   fetchBilling,
+  hasRemainingQuota,
+  isPoolExhausted,
   poolForKeyType,
   resetSpan,
+  selectAutoCountingPool,
   usageFromBilling,
 } from '../src/billing.mjs'
 
@@ -120,4 +123,41 @@ test('usageFromBilling reports 401 expiry and unreachable endpoints', () => {
   )
   assert.deepEqual(mixed.windows, [])
   assert.match(mixed.error, /subscription=0, budget=502/)
+})
+
+test('selectAutoCountingPool covers all Plan+Credits combinations', () => {
+  const mk = (vibePct, apiPct, { apiLimit = 30, vibePayg = false, subPayg = false } = {}) => ({
+    subscription: { plan_name: 'Vibe Pro', vibe_payg_enabled: subPayg },
+    budget: {
+      vibe_budget: { usage_percentage: vibePct, initial_budget: 300, payg_enabled: vibePayg },
+      api_budget: { usage_percentage: apiPct, initial_budget: apiLimit },
+    },
+  })
+
+  // 1. Plan < 100% + Credit < 100% -> vibe_budget
+  assert.equal(selectAutoCountingPool(mk(40, 20), { keyType: 'vibe' }, { acpAvailable: true }), 'vibe_budget')
+  // 2. Plan < 100% + Credit 100% -> vibe_budget (Plan still usable via ACP!)
+  assert.equal(selectAutoCountingPool(mk(40, 100), { keyType: 'vibe' }, { acpAvailable: true }), 'vibe_budget')
+  // 3. Plan 100% (non-PAYG) + Credit < 100% -> api_budget
+  assert.equal(selectAutoCountingPool(mk(100, 10), { keyType: 'vibe' }, { acpAvailable: true }), 'api_budget')
+  // 4. Plan 100% (PAYG enabled) + Credit < 100% -> vibe_budget
+  assert.equal(selectAutoCountingPool(mk(100, 10, { subPayg: true }), { keyType: 'vibe' }, { acpAvailable: true }), 'vibe_budget')
+  assert.equal(selectAutoCountingPool(mk(100, 10, { vibePayg: true }), { keyType: 'vibe' }, { acpAvailable: true }), 'vibe_budget')
+  // 5. Plan 100% + Credit 0 limit (Free account) or Credit 100% -> vibe_budget
+  assert.equal(selectAutoCountingPool(mk(100, 0, { apiLimit: 0 }), { keyType: 'vibe' }, { acpAvailable: true }), 'vibe_budget')
+  assert.equal(selectAutoCountingPool(mk(100, 100), { keyType: 'vibe' }, { acpAvailable: true }), 'vibe_budget')
+  // 6. acpAvailable: false or keyType: 'api' -> api_budget
+  assert.equal(selectAutoCountingPool(mk(40, 20), { keyType: 'vibe' }, { acpAvailable: false }), 'api_budget')
+  assert.equal(selectAutoCountingPool(mk(40, 20), { keyType: 'api' }, { acpAvailable: true }), 'api_budget')
+
+  assert.equal(isPoolExhausted({ usage_percentage: 100 }, false), true)
+  assert.equal(isPoolExhausted({ usage_percentage: 100 }, true), false)
+  assert.equal(hasRemainingQuota({ usage_percentage: 50, initial_budget: 30 }), true)
+  assert.equal(hasRemainingQuota({ usage_percentage: 0, initial_budget: 0 }), false)
+
+  const flipped = usageFromBilling(mk(100, 10), { keyType: 'vibe' }, { counting: 'api_budget' })
+  assert.equal(flipped.windows[0].name, 'Monthly Vibe')
+  assert.equal(flipped.windows[0].aside, true)
+  assert.equal(flipped.windows[1].name, 'Platform API credits')
+  assert.equal(flipped.windows[1].aside, undefined)
 })

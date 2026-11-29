@@ -1,54 +1,56 @@
-# magpie-mistral-pool
+# magpie-mistral-code
 
-[![CI](https://github.com/zhuangzm/magpie-mistral-pool/actions/workflows/ci.yml/badge.svg)](https://github.com/zhuangzm/magpie-mistral-pool/actions/workflows/ci.yml)
+[![CI](https://github.com/SammySnake-d/magpie-mistral-code/actions/workflows/ci.yml/badge.svg)](https://github.com/SammySnake-d/magpie-mistral-code/actions/workflows/ci.yml)
 
 **[English → README.en.md](README.en.md)**
 
-把 **Mistral 账号的 Vibe 额度**接进 [magpie](https://github.com/yetone/magpie)。同一个插件提供两种引擎：一种走官方 ACP，消耗套餐的 **$300 Vibe 池**；一种走诚实直连，按非 Mistral 产品计到 **$30 API 池**。
+把 **Mistral 账号的 Vibe 额度（$300 Plan + $30 API Credits）**接进 [magpie](https://github.com/yetone/magpie)。基于 [zhuangzm/magpie-mistral-pool](https://github.com/zhuangzm/magpie-mistral-pool) 重构，叠加 OAuth 登录防 429 限流修复，并默认开启 **`engine: "auto"`**：自动优先消耗 **$300 Monthly Vibe**（官方 `vibe-acp`），用尽或不可用时自动无缝切换到 **$30 Platform API credits**（诚实直连）。
 
-> 非官方插件，与 Mistral AI 无隶属关系。不伪造客户端指纹、不模拟官方客户端 User-Agent——直连引擎就是一个规矩的 OpenAI 兼容 provider。
+> 非官方插件，与 Mistral AI 无隶属关系。直连聊天请求不做客户端指纹或 User-Agent 伪装；仅在 OAuth 浏览器登录及 `console.mistral.ai` 身份接口请求上对齐官方 CLI 头并关闭 keep-alive 以规避 Cloudflare/Mistral 429。
 
-## 两个引擎的差别
+## 三种引擎模式
 
 | 引擎 | 请求由谁发出 | 扣哪本账 |
 | --- | --- | --- |
-| `direct`（默认） | 插件自己，走 OpenAI Chat Completions | 2026-12-01 起，非 Mistral 产品的调用计 **$30 Platform API 额度** |
-| `acp` | 官方 `vibe-acp` 子进程（ACP + 本机 MCP 回桥） | 官方产品路径，计 **$300 Monthly Vibe 额度** |
+| `auto`（默认） | 优先官方 `vibe-acp`，402 用尽 / 未装 CLI / API key 时自动切到直连 | 同时自动用满 **$300 Monthly Vibe** 与 **$30 Platform API credits** |
+| `acp` | 仅走官方 `vibe-acp` 子进程（ACP + 本机 MCP 回桥） | 强制计 **$300 Monthly Vibe 额度** |
+| `direct` | 仅走插件直连 OpenAI Chat Completions | 计 **$30 Platform API 额度** |
 
-两者暴露同一份 Vibe surface 模型表，并在用量卡里同时展示计划的两本账。
+三种模式均暴露同一份 Vibe surface 模型表，并在用量卡里同时展示计划的两本账。
 
 Provider id：`mistral-vibe`，与 Magpie 内置的 `mistral` API key provider 相互独立。
 
-## 双入口并存（$300 主路 + $30 兜底）
+## 自动双池路由（`engine: "auto"`）怎么工作
 
-同一份插件可以加载两次，各自独立 id：
+1. **优先 Plan（$300 / ACP）**：本机有 `vibe-acp` 且账号为 Vibe/未知类型时，直接走官方 `vibe-acp` 桥接，消耗 Monthly Vibe 池。
+2. **无缝兜底 Credits（$30 / Direct）**：
+   - 当 `vibe-acp` 返回 **402**（Monthly Vibe 额度用尽）时，**当次请求立即回落到直连**继续完成，不报错中断，并在冷却期内（默认 5 分钟）直接走直连。
+   - 当本机未安装 `vibe-acp`（或启动返回 `ENOENT`）、账号为纯 `API` key、或请求 `codestral` / `ministral` / `pixtral` 等 API surface 模型时，自动走直连。
+   - 当月度额度重置后，`auth.usage()` 检测到 `vibe_budget` 未耗尽会自动清除冷却并切回 ACP。
+3. **不乱烧 API 额度**：仅在 **402 额度耗尽** 或 **`vibe-acp` 不可用** 时回落直连；遇到 **429 限流** 或 **499 客户端取消** 时绝不回落，直接返回给 Magpie 重试语义处理。
+4. **用量卡自动切换主计数池**：`auto` 模式下，Monthly Vibe 未用尽时主计数为 Monthly Vibe；当 Monthly Vibe 用尽且 Platform API credits 仍有余量时，主计数自动切换为 Platform API credits，避免 Magpie 因其中一个池归零而提前停用账号。
+
+如需把两个池拆成两个独立入口，也可以显式指定 `engine: "acp"` 与 `engine: "direct"` + `providerId: "mistral-vibe-api"`：
 
 ```jsonc
 [
-  { "spec": "github:zhuangzm/magpie-mistral-pool",
+  { "spec": "github:SammySnake-d/magpie-mistral-code",
     "options": { "engine": "acp" } },
-  { "spec": "github:zhuangzm/magpie-mistral-pool",
+  { "spec": "github:SammySnake-d/magpie-mistral-code",
     "options": { "engine": "direct", "providerId": "mistral-vibe-api" } }
 ]
 ```
-
-第二个入口的 provider 名是 **Mistral Vibe (API)**；`providerId` 留空则回落 `mistral-vibe`。宿主按 providerId 隔离凭证、配置与用量，两个入口不会共用同一个 key 槽。
 
 改完 `engine` / `providerId` 后要重载插件宿主（或重启 Magpie），运行中的 UI 可能还缓存着旧的 provider 对象。
 
 ## 安装
 
-三种方式任选其一：
-
 ```sh
 # 1) GitHub
-magpie plugin add github:zhuangzm/magpie-mistral-pool
+magpie plugin add github:SammySnake-d/magpie-mistral-code
 
 # 2) 本地目录（改代码时用）
 magpie plugin add <本仓库路径>
-
-# 3) npm 包（可选，尚未发布；流程见 docs/publish.md）
-# magpie plugin add @solary/magpie-mistral-pool
 ```
 
 然后登录：
@@ -57,25 +59,16 @@ magpie plugin add <本仓库路径>
 magpie plugin login mistral-vibe
 ```
 
-## 引擎 acp：官方 CLI（$300 Vibe 池）
+## 引擎 acp / auto：官方 CLI（$300 Vibe 池）
 
-需要跑 Magpie 插件宿主的这台机器上有官方 CLI：
+需要跑 Magpie 插件宿主的这台机器上有官方 CLI（未安装时 `auto` 会自动降级到直连 `$30` 池）：
 
 ```sh
 uv tool install --python 3.14 mistral-vibe
 vibe-acp --version
 ```
 
-在 `plugins.json` 里选择它：
-
-```jsonc
-{
-  "spec": "github:zhuangzm/magpie-mistral-pool",
-  "options": { "engine": "acp" }
-}
-```
-
-此时 provider 名为 **Mistral Vibe (ACP · $300)**。代理默认自动跟随系统代理，要固定端口时再写 `proxyUrl`（见「代理」）。
+插件会自动从 `PATH` 以及 `~/.local/bin/vibe-acp`、`/opt/homebrew/bin/vibe-acp`、`/usr/local/bin/vibe-acp` 查找 `vibe-acp`（macOS GUI 进程未继承 shell `PATH` 时也能找到）。默认 provider 名为 **Mistral Vibe (Auto)**，显式 `engine: "acp"` 时为 **Mistral Vibe (ACP · $300)**，显式 `engine: "direct"` 时为 **Mistral Vibe**。
 
 桥接怎么做的：
 
@@ -89,12 +82,13 @@ vibe-acp --version
 
 | 选项 | 默认 | 作用 |
 | --- | --- | --- |
-| `engine` | `direct` | `direct` / `acp` |
+| `engine` | `auto` | `auto`（优先 ACP，402/无 CLI 自动回落 direct）/ `acp` / `direct` |
 | `providerId` | `mistral-vibe` | provider id，双入口时用它区分 |
 | `providerName` | 按引擎推导 | 面板上显示的名字 |
+| `acpFallbackCooldownMs` | `300000` | `auto` 模式下 ACP 402 或不可用后回落 direct 的冷却时间（毫秒） |
 | `proxyUrl` | 空（自动探测） | 出站代理：URL / `system` / `none`，同时下发给 ACP 子进程 |
 | `noProxy` | 空（读 `NO_PROXY`） | 额外的直连例外，逗号分隔，支持 `*`、`.domain`、CIDR |
-| `vibeAcpPath` | 走 `PATH`（Windows 用 `where.exe` 找） | 显式指定 `vibe-acp` |
+| `vibeAcpPath` | 自动查找 `PATH` 与 `~/.local/bin` | 显式指定 `vibe-acp` |
 | `vibeAcpArgs` | `[]` | 仅供测试用包装器，需与 `vibeAcpPath` 一起用 |
 | `maxSessions` | 4 | 单个桥里并发的 ACP 会话上限 |
 | `maxBridges` | 4 | 按 key 区分的桥实例上限，LRU 回收空闲桥 |
@@ -105,12 +99,17 @@ vibe-acp --version
 | `idleMs` | 300000 | 流式 chunk 之间的空闲预算 |
 | `includeApiSurface` | `false` | 是否放出 `codestral` / `ministral` / `pixtral` |
 
-环境变量：`VIBE_ACP_CMD` 覆盖 `vibe-acp` 命令；`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` 参与下面的代理自动探测。
+环境变量：`VIBE_ACP_CMD` 覆盖 `vibe-acp` 命令；`MISTRAL_VIBE_UA` 覆盖 OAuth 登录与 `whoami` 的 User-Agent（默认 `mistral-client-python/Mistral-Vibe/3.1.3`）；`MISTRAL_VIBE_POLL_MS` 覆盖登录轮询间隔；`MISTRAL_VIBE_API_BASE` / `MISTRAL_VIBE_CONSOLE_API` 覆盖 API/Console 基址；`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` 参与代理自动探测。
 
-## 登录
+## 登录与 OAuth 429 防护
 
 - **浏览器（PKCE）**：与官方 CLI 同一流程——`POST console.mistral.ai/api/vibe/sign-in`，打开返回的页面，轮询，再把 token 换成 API key；key 存在 Magpie 的 auth store 里。
 - **Vibe API key**：粘贴 console 里 *Code > Vibe Code CLI* 生成的 key。
+- **OAuth 429 修复（源自 `magpie-mistral-code` v0.2.1–v0.2.2）**：
+  - 对 `/api/vibe/sign-in`、`/poll`、`/exchange` 以及 `console.mistral.ai/api/vibe/whoami` 默认携带官方客户端 UA（`mistral-client-python/Mistral-Vibe/3.1.3`），避免宿主默认 `Bun/*` / `undici` UA 触发 Cloudflare/Mistral 429。
+  - 登录与 `whoami` 请求强制 `connection: close` 与 `keepalive: false`，防止复用连接被限流牵连。
+  - `poll` / `exchange` 遇到 429 时解析 `Retry-After` 并做带上限（30s）的指数退避与最多 6 次重试，记录 `cf-ray` 诊断日志；`startSignIn` 遇到 429 则不盲目连点重试，直接给出明确提示。
+  - 直连 `/v1/chat/completions` 保持诚实，不写入伪造的 User-Agent（除非用户显式配置 `options.userAgent`）。
 
 `whoami` 的读取以 console 的 origin 为根：基址末尾的 `/v1`（或 `/api/v1`）会先被剥掉再拼 `/api/vibe/whoami`，所以永远不会打到 `/v1/api/vibe/whoami`。
 
@@ -193,10 +192,15 @@ REPLAY_OVERFLOW，不再静默截断把模型留在残缺上下文里。
 
 ## 安全与边界
 
-- 不伪造 User-Agent、不模拟客户端指纹、不做多 key 轮换；多账号与轮换交给 Magpie 原生能力。
+- 直连聊天请求不伪造 User-Agent、不模拟客户端指纹、不做多 key 轮换；多账号与轮换交给 Magpie 原生能力。（仅 OAuth 登录及 `console.mistral.ai/api/vibe/whoami` 携带官方 CLI UA 并关闭 keep-alive 以防 429。）
 - 出站请求头走白名单清洗，只保留必要字段，不透传宿主的杂项头。
 - 只读 `billing` / `whoami`，不在本地落额度缓存。
 - ACP 子进程的运行时 `VIBE_HOME` 退出即清理（Windows 走 `taskkill /T` 兜底）；会话存储根是持久的，按 key 隔离在 `~/.magpie-mistral-pool/<keyId>/sessions`，只含 CLI 自身的会话记录，不含凭证。
+
+## 致谢
+
+- 上游基础：[zhuangzm/magpie-mistral-pool](https://github.com/zhuangzm/magpie-mistral-pool)
+- 早期上游与 OAuth/计费/思考适配：[hxquan-q/magpie-mistral-code](https://github.com/hxquan-q/magpie-mistral-code)、[songlairui/magpie-mistral-code](https://github.com/songlairui/magpie-mistral-code)
 
 ## 测试
 

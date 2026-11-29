@@ -108,9 +108,44 @@ export async function fetchBilling(key, options = {}) {
   }
 }
 
+/** Whether a pool is exhausted (100% used without PAYG overage enabled). */
+export function isPoolExhausted(pool, paygEnabled = false) {
+  if (!pool || typeof pool.usage_percentage !== 'number' || !Number.isFinite(pool.usage_percentage)) {
+    return false
+  }
+  if (paygEnabled === true || pool.payg_enabled === true) return false
+  return pool.usage_percentage >= 100
+}
+
+/** Whether a pool has a positive limit and remaining quota below 100%. */
+export function hasRemainingQuota(pool) {
+  if (!pool || typeof pool.usage_percentage !== 'number' || !Number.isFinite(pool.usage_percentage)) {
+    return false
+  }
+  if (pool.initial_budget !== undefined && !(Number(pool.initial_budget) > 0)) return false
+  return pool.usage_percentage < 100
+}
+
+/**
+ * Pick the active counting pool in `auto` mode:
+ * - API keys or hosts without `vibe-acp` run `direct` -> `api_budget`.
+ * - Vibe keys prefer `vibe_budget` ($300 Plan via ACP), and flip to `api_budget`
+ *   ($30 Platform API credits via direct) once `vibe_budget` is exhausted and
+ *   `api_budget` still has remaining quota.
+ */
+export function selectAutoCountingPool(billing, info = {}, { acpAvailable = true } = {}) {
+  if (info?.keyType === 'api' || !acpAvailable) return 'api_budget'
+  const budget = billing?.budget
+  const vibe = budget?.vibe_budget
+  const api = budget?.api_budget
+  const payg = billing?.subscription?.vibe_payg_enabled === true || vibe?.payg_enabled === true
+  if (isPoolExhausted(vibe, payg) && hasRemainingQuota(api)) return 'api_budget'
+  return 'vibe_budget'
+}
+
 /** The Magpie usage shape: plan plus the windows the key's own pool leads. */
-export function usageFromBilling(billing, info = {}) {
-  const counting = poolForKeyType(info.keyType)
+export function usageFromBilling(billing, info = {}, options = {}) {
+  const counting = options.counting ?? poolForKeyType(info.keyType)
   const windows = budgetToWindows(billing?.budget, counting)
   const plan = billing?.subscription?.plan_name ?? info.planName ?? undefined
   const payg = billing?.subscription?.vibe_payg_enabled ?? billing?.budget?.vibe_budget?.payg_enabled

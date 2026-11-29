@@ -1,56 +1,58 @@
-# magpie-mistral-pool
+# magpie-mistral-code
 
-[![CI](https://github.com/zhuangzm/magpie-mistral-pool/actions/workflows/ci.yml/badge.svg)](https://github.com/zhuangzm/magpie-mistral-pool/actions/workflows/ci.yml)
+[![CI](https://github.com/SammySnake-d/magpie-mistral-code/actions/workflows/ci.yml/badge.svg)](https://github.com/SammySnake-d/magpie-mistral-code/actions/workflows/ci.yml)
 
 **[中文 → README.md](README.md)**
 
-Put a **Mistral account's Vibe allowance** behind [magpie](https://github.com/yetone/magpie). One plugin, two engines: the official ACP path billed to the plan's **$300 Vibe pool**, or an honest direct connection billed to the **$30 API pool**.
+Put a **Mistral account's Vibe allowance ($300 Plan + $30 API Credits)** behind [magpie](https://github.com/yetone/magpie). Rebased onto [zhuangzm/magpie-mistral-pool](https://github.com/zhuangzm/magpie-mistral-pool), with OAuth 429 resilience from `magpie-mistral-code` and **`engine: "auto"`** enabled by default: uses the official `vibe-acp` path (**$300 Monthly Vibe**) first and falls back automatically to honest direct Chat Completions (**$30 Platform API credits**) when Plan quota is exhausted or `vibe-acp` is unavailable.
 
-> Unofficial plugin, not affiliated with Mistral AI. No client fingerprint spoofing and no faked official User-Agent — the direct engine is an ordinary OpenAI-compatible provider.
+> Unofficial plugin, not affiliated with Mistral AI. Direct chat completions do not spoof a client fingerprint or User-Agent; only browser OAuth sign-in and `console.mistral.ai` `whoami` send the official CLI User-Agent with keep-alive disabled to avoid Cloudflare/Mistral 429 rate limits.
 
-## The two engines
+## The three engines
 
 | Engine | Who sends the request | Which pool it bills |
 | --- | --- | --- |
-| `direct` (default) | the plugin itself, over OpenAI Chat Completions | from 2026-12-01, calls from non-Mistral products count against the **$30 Platform API allowance** |
-| `acp` | the official `vibe-acp` child (ACP plus a loopback MCP bridge) | the official product path, counted against the **$300 Monthly Vibe allowance** |
+| `auto` (default) | Official `vibe-acp` first; automatically falls back to direct on 402, missing CLI, or API keys | Automatically uses both the **$300 Monthly Vibe** pool and the **$30 Platform API credits** pool |
+| `acp` | Always uses the official `vibe-acp` child (ACP plus a loopback MCP bridge) | Always bills the **$300 Monthly Vibe allowance** |
+| `direct` | Always uses plain OpenAI Chat Completions | Bills the **$30 Platform API allowance** |
 
-Both engines expose the same Vibe-surface model list and show both pools on the usage card.
+All three modes expose the same Vibe-surface model list and show both pools on the usage card.
 
 Provider id: `mistral-vibe`, independent of Magpie's built-in `mistral` API-key provider.
 
-The panel names entries by engine: **Mistral Vibe (ACP · $300)** for `acp` and **Mistral Vibe (API)** for `direct`. `options.providerName` overrides either.
+The panel names entries by engine: **Mistral Vibe (Auto)** for `auto`, **Mistral Vibe (ACP · $300)** for `acp`, and **Mistral Vibe** / **Mistral Vibe (API)** for `direct`. `options.providerName` overrides any of them.
 
-## Two entries side by side ($300 main + $30 fallback)
+## How automatic dual-pool routing (`engine: "auto"`) works
 
-The same plugin can be loaded twice, each entry with its own id:
+1. **Plan first ($300 / ACP)**: when `vibe-acp` is available and the account is a Vibe/unknown key, requests run through the official `vibe-acp` bridge against the Monthly Vibe pool.
+2. **Seamless fallback to Credits ($30 / Direct)**:
+   - If `vibe-acp` returns **402** (Monthly Vibe exhausted), **the same request immediately falls back to direct** and enters a cooldown window (5 minutes by default) so subsequent requests skip ACP without failing.
+   - If `vibe-acp` is not installed (or spawning fails with `ENOENT`), the account is an `API` key, or the request targets an API-surface model (`codestral` / `ministral` / `pixtral`), requests go directly.
+   - Once `auth.usage()` sees `vibe_budget` has remaining quota again (e.g., after monthly reset), the cooldown clears and requests switch back to ACP.
+3. **Never wastes API credits on transient errors**: fallback triggers ONLY on **402 quota exhaustion** or **`vibe-acp` unavailability**. Rate limits (**429**) and client cancellations (**499**) are returned as-is for Magpie's own retry handling.
+4. **Automatic primary counting pool on the usage card**: in `auto` mode, `vibe_budget` leads while it has quota (or PAYG is enabled), and flips to `api_budget` when `vibe_budget` reaches 100% and `api_budget` still has remaining credits.
+
+You can still load separate entries side by side if you prefer explicit separation:
 
 ```jsonc
 [
-  { "spec": "github:zhuangzm/magpie-mistral-pool",
+  { "spec": "github:SammySnake-d/magpie-mistral-code",
     "options": { "engine": "acp" } },
-  { "spec": "github:zhuangzm/magpie-mistral-pool",
+  { "spec": "github:SammySnake-d/magpie-mistral-code",
     "options": { "engine": "direct", "providerId": "mistral-vibe-api" } }
 ]
 ```
-
-A blank `providerId` falls back to `mistral-vibe`. The host keys credentials, config and usage by providerId, so the two entries never share a key slot.
 
 Reload the plugin host (or restart Magpie) after changing `engine` / `providerId`; a running UI can keep the old provider object cached.
 
 ## Install
 
-Pick one:
-
 ```sh
 # 1) GitHub
-magpie plugin add github:zhuangzm/magpie-mistral-pool
+magpie plugin add github:SammySnake-d/magpie-mistral-code
 
 # 2) local folder (when editing the code)
 magpie plugin add <path-to-this-repo>
-
-# 3) npm package (optional, not published yet; see docs/publish.md)
-# magpie plugin add @solary/magpie-mistral-pool
 ```
 
 Then sign in:
@@ -59,25 +61,16 @@ Then sign in:
 magpie plugin login mistral-vibe
 ```
 
-## Engine: acp (official CLI, $300 Vibe pool)
+## Engine: acp / auto (official CLI, $300 Vibe pool)
 
-Needs the official CLI on the machine that runs the Magpie plugin host:
+Needs the official CLI on the machine that runs the Magpie plugin host (if missing, `auto` falls back to `direct` automatically):
 
 ```sh
 uv tool install --python 3.14 mistral-vibe
 vibe-acp --version
 ```
 
-Select it in `plugins.json`:
-
-```jsonc
-{
-  "spec": "github:zhuangzm/magpie-mistral-pool",
-  "options": { "engine": "acp" }
-}
-```
-
-The provider is then named **Mistral Vibe (ACP · $300)**. The proxy follows the system by default; write `proxyUrl` only to pin a port (see *Proxy*).
+The plugin discovers `vibe-acp` from `PATH` as well as `~/.local/bin/vibe-acp`, `/opt/homebrew/bin/vibe-acp`, and `/usr/local/bin/vibe-acp` (so GUI-launched Magpie on macOS finds `uv tool` installs even without shell `PATH`).
 
 How the bridge works:
 
@@ -91,12 +84,13 @@ How the bridge works:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `engine` | `direct` | `direct` / `acp` |
+| `engine` | `auto` | `auto` (ACP first, auto-fallback to direct) / `acp` / `direct` |
 | `providerId` | `mistral-vibe` | provider id; use it to tell two entries apart |
 | `providerName` | derived from engine | name shown in the panel |
+| `acpFallbackCooldownMs` | `300000` | cooldown in ms before retrying ACP after 402 or unavailable in `auto` mode |
 | `proxyUrl` | empty (auto-detect) | outbound proxy: URL / `system` / `none`; also handed to the ACP child |
 | `noProxy` | empty (reads `NO_PROXY`) | extra direct-connect exceptions, comma separated, `*` / `.domain` / CIDR supported |
-| `vibeAcpPath` | `PATH` (via `where.exe` on Windows) | pin `vibe-acp` explicitly |
+| `vibeAcpPath` | `PATH` + `~/.local/bin` | pin `vibe-acp` explicitly |
 | `vibeAcpArgs` | `[]` | test-only wrapper args, used with `vibeAcpPath` |
 | `maxSessions` | 4 | concurrent ACP sessions per bridge |
 | `maxBridges` | 4 | per-key bridge instances; idle ones are reclaimed LRU |
@@ -107,12 +101,17 @@ How the bridge works:
 | `idleMs` | 300000 | idle budget between stream chunks |
 | `includeApiSurface` | `false` | also expose `codestral` / `ministral` / `pixtral` |
 
-Environment: `VIBE_ACP_CMD` overrides the `vibe-acp` command; `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` take part in the proxy lookup described under *Proxy*.
+Environment: `VIBE_ACP_CMD` overrides the `vibe-acp` command; `MISTRAL_VIBE_UA` overrides the User-Agent used during OAuth sign-in and `whoami` (default `mistral-client-python/Mistral-Vibe/3.1.3`); `MISTRAL_VIBE_POLL_MS` overrides the sign-in poll interval; `MISTRAL_VIBE_API_BASE` / `MISTRAL_VIBE_CONSOLE_API` override API/Console bases; `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` / `NO_PROXY` take part in the proxy lookup described under *Proxy*.
 
-## Sign in
+## Sign in & OAuth 429 resilience
 
 - **Browser (PKCE)** — same flow as the official CLI: `POST console.mistral.ai/api/vibe/sign-in`, open the returned page, poll, then exchange the token for an API key. The key is stored by Magpie's auth store.
 - **Vibe API key** — paste a key created in the console under *Code > Vibe Code CLI*.
+- **OAuth 429 fixes (from `magpie-mistral-code` v0.2.1–v0.2.2)**:
+  - Sends the official Vibe CLI `User-Agent` (`mistral-client-python/Mistral-Vibe/3.1.3`) on `/api/vibe/sign-in`, `/poll`, `/exchange`, and `console.mistral.ai/api/vibe/whoami` so host defaults (`Bun/*`, `undici`) do not trigger 429s.
+  - Forces `connection: close` and `keepalive: false` on sign-in and `whoami` requests.
+  - Retries `poll` and `exchange` 429s with `Retry-After` / bounded exponential backoff (capped at 30s, max 6 attempts) and logs `cf-ray` diagnostics; fails fast with a clear prompt if `startSignIn` receives 429.
+  - Direct `/v1/chat/completions` stays honest and never injects a User-Agent unless `options.userAgent` is set.
 
 The whoami read is rooted at the console origin: a trailing `/v1` (or `/api/v1`) is stripped before `/api/vibe/whoami` is appended, so the plugin never requests `/v1/api/vibe/whoami`.
 
@@ -199,10 +198,15 @@ instead of silently truncating the transcript.
 
 ## Security and scope
 
-- No User-Agent spoofing, no client fingerprint emulation, no multi-key rotation; accounts and rotation stay in Magpie's own features.
+- No User-Agent spoofing or client fingerprint emulation on direct chat completions; multi-key rotation stays in Magpie's own features. (Only OAuth browser sign-in and `console.mistral.ai/api/vibe/whoami` send the official Vibe CLI User-Agent with `connection: close` and `keepalive: false` to prevent 429s.)
 - Outbound headers go through a whitelist, so unrelated host headers never leak upstream.
 - Only `billing` and `whoami` are read; no quota is cached locally.
 - Each ACP child's runtime `VIBE_HOME` is removed on exit (`taskkill /T` as the Windows fallback); the session storage root persists, keyed under `~/.magpie-mistral-pool/<keyId>/sessions` — it holds the CLI's own session records only, never credentials.
+
+## Credits
+
+- Upstream base: [zhuangzm/magpie-mistral-pool](https://github.com/zhuangzm/magpie-mistral-pool)
+- Prior upstream & OAuth/billing/thinking work: [hxquan-q/magpie-mistral-code](https://github.com/hxquan-q/magpie-mistral-code), [songlairui/magpie-mistral-code](https://github.com/songlairui/magpie-mistral-code)
 
 ## Tests
 

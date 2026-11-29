@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { readFileSync, rmSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { AcpBridge } from '../src/acp/runtime.mjs'
-import { buildChildEnv, prepareVibeHome, stableSessionsDir } from '../src/acp/config.mjs'
+import { buildChildEnv, isVibeAcpAvailable, prepareVibeHome, resolveVibeAcp, stableSessionsDir } from '../src/acp/config.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const fake = join(here, '..', 'fixtures', 'fake-vibe-acp.mjs')
@@ -585,6 +585,44 @@ test('ACP recycles the child if an abandoned prompt fails to settle in time', as
     assert.match(await retry.text(), /ok:turn=1/)
     assert.equal(acp.stats.activeRequests, 0)
     assert.equal(acp.stats.live, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('resolveVibeAcp falls back to ~/.local/bin and isVibeAcpAvailable checks executability', () => {
+  const home = mkdtempSync(join(tmpdir(), 'magpie-vibe-home-'))
+  try {
+    const localBin = join(home, '.local', 'bin')
+    mkdirSync(localBin, { recursive: true })
+    const binName = process.platform === 'win32' ? 'vibe-acp.exe' : 'vibe-acp'
+    const binPath = join(localBin, binName)
+    writeFileSync(binPath, '#!/bin/sh\nexit 0\n', 'utf8')
+    if (process.platform !== 'win32') chmodSync(binPath, 0o755)
+
+    const resolved = resolveVibeAcp(undefined, { env: { PATH: '' }, home })
+    assert.equal(resolved, binPath)
+    assert.equal(isVibeAcpAvailable(binPath, { env: { PATH: '' }, home }), true)
+    assert.equal(isVibeAcpAvailable(join(home, 'missing-vibe-acp'), { env: { PATH: '' }, home }), false)
+    assert.equal(isVibeAcpAvailable(home, { env: { PATH: '' }, home }), false)
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('AcpBridge maps spawn ENOENT to ACP_UNAVAILABLE (503)', async () => {
+  const acp = bridge({
+    vibeAcpPath: join(tmpdir(), `nonexistent-vibe-acp-${Date.now()}`),
+    vibeAcpArgs: [],
+  })
+  try {
+    await assert.rejects(
+      acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'enoent-1',
+        payload: payload({ messages: [{ role: 'user', content: 'hello' }] }),
+      })),
+      (error) => error?.code === 'ACP_UNAVAILABLE' && error?.status === 503,
+    )
   } finally {
     await acp.dispose()
   }

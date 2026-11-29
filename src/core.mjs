@@ -381,10 +381,16 @@ export async function identifyKey(key, options = {}) {
   // `https://api.mistral.ai/api/vibe/whoami`, never `/v1/api/vibe/whoami`.
   const consoleBase = options.consoleBase ?? options.baseUrl
   try {
-    const response = await fetchImpl(whoamiUrlOf({ consoleBase }), {
-      headers: sanitizeHeaders(null, { key, userAgent: options.userAgent }),
+    const fetchInit = {
+      headers: sanitizeHeaders(null, {
+        key,
+        userAgent: options.userAgent,
+        extraHeaders: options.extraHeaders,
+      }),
       signal: AbortSignal.timeout(options.timeoutMs ?? 5_000),
-    })
+    }
+    if (options.keepalive === false) fetchInit.keepalive = false
+    const response = await fetchImpl(whoamiUrlOf({ consoleBase }), fetchInit)
     if (!response.ok) {
       await response.body?.cancel?.().catch?.(() => {})
       return { keyType: 'unknown', status: response.status }

@@ -29,13 +29,21 @@ import {
   cloneStaticModels,
   consoleApiOf,
   identifyKey,
+  isApiSurfaceModel,
   isStreamBody,
   loadModels,
   sanitizeHeaders,
 } from './src/core.mjs'
 import { mistralBody } from './src/thinking.mjs'
-import { fetchBilling, usageFromBilling } from './src/billing.mjs'
+import {
+  fetchBilling,
+  hasRemainingQuota,
+  isPoolExhausted,
+  selectAutoCountingPool,
+  usageFromBilling,
+} from './src/billing.mjs'
 import { createTransport } from './src/transport.mjs'
+import { isVibeAcpAvailable } from './src/acp/config.mjs'
 import { createAcpBridge } from './src/acp/runtime.mjs'
 import { resolveProxy } from './src/proxy.mjs'
 
@@ -45,7 +53,10 @@ const POLL_429_MAX_ATTEMPTS = 6
 const EXCHANGE_MAX_ATTEMPTS = 6
 const SIGN_IN_TTL_MS = 10 * 60 * 1_000
 const KEY_TYPE_TTL_MS = 10 * 60 * 1_000
+const ACP_FALLBACK_COOLDOWN_MS = 5 * 60 * 1_000
+const ACP_PROBE_TTL_MS = 60_000
 const WORKSPACE_NOT_ELIGIBLE_CODE = 9004
+const DEFAULT_SIGN_IN_UA = 'mistral-client-python/Mistral-Vibe/3.1.3'
 
 const keyOf = (auth) => auth?.key || auth?.access || ''
 
@@ -108,16 +119,28 @@ async function readErrorInfo(response) {
 }
 
 function signInHeaders(ctx, extra = {}) {
-  const headers = { accept: 'application/json', ...extra }
-  if (ctx.userAgent) headers['user-agent'] = ctx.userAgent
-  return headers
+  const extraHeaders = extra instanceof Headers ? Object.fromEntries(extra) : extra
+  return {
+    accept: 'application/json',
+    'user-agent': ctx?.userAgent || DEFAULT_SIGN_IN_UA,
+    connection: 'close',
+    ...extraHeaders,
+  }
+}
+
+function signInFetch(ctx, url, init = {}) {
+  return ctx.fetch(url, {
+    ...init,
+    headers: signInHeaders(ctx, init.headers),
+    keepalive: false,
+  })
 }
 
 async function startSignIn(ctx, signal) {
   const codeVerifier = newVerifier()
-  const response = await ctx.fetch(`${ctx.consoleApi}/vibe/sign-in`, {
+  const response = await signInFetch(ctx, `${ctx.consoleApi}/vibe/sign-in`, {
     method: 'POST',
-    headers: signInHeaders(ctx, { 'content-type': 'application/json' }),
+    headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       code_challenge: challengeOf(codeVerifier),
       code_challenge_method: 'S256',
@@ -126,6 +149,12 @@ async function startSignIn(ctx, signal) {
   })
   if (!response.ok) {
     const { detail } = await readErrorInfo(response)
+    const cfRay = response.headers?.get?.('cf-ray') || ''
+    const retryAfter = response.headers?.get?.('retry-after') || ''
+    ctx.log?.(
+      'warn',
+      `sign-in start ${response.status}${cfRay ? ` cf-ray=${cfRay}` : ''}${retryAfter ? ` retry-after=${retryAfter}` : ''}${detail ? ` detail=${detail}` : ''}`,
+    )
     const suffix = response.status === 429 ? ' (rate-limited; switch proxy node or wait before trying again)' : ''
     throw new Error(`Mistral sign-in could not start (${response.status}${detail ? `: ${detail}` : ''})${suffix}`)
   }
@@ -143,7 +172,7 @@ async function startSignIn(ctx, signal) {
 }
 
 async function pollSignIn(ctx, pollUrl, signal) {
-  const response = await ctx.fetch(pollUrl, { headers: signInHeaders(ctx), signal })
+  const response = await signInFetch(ctx, pollUrl, { signal })
   if (response.status === 410) {
     await response.body?.cancel?.().catch(() => {})
     return { status: 'expired' }
@@ -172,9 +201,9 @@ async function exchangeSignIn(ctx, processId, exchangeToken, codeVerifier, signa
   for (let attempt = 1; attempt <= EXCHANGE_MAX_ATTEMPTS; attempt += 1) {
     let response
     try {
-      response = await ctx.fetch(url, {
+      response = await signInFetch(ctx, url, {
         method: 'POST',
-        headers: signInHeaders(ctx, { 'content-type': 'application/json' }),
+        headers: { 'content-type': 'application/json' },
         body: payload,
         signal,
       })
@@ -224,8 +253,8 @@ async function exchangeSignIn(ctx, processId, exchangeToken, codeVerifier, signa
 }
 
 async function whoamiOf(ctx, key) {
-  const response = await ctx.fetch(`${ctx.consoleApi}/vibe/whoami`, {
-    headers: signInHeaders(ctx, { authorization: `Bearer ${key}` }),
+  const response = await signInFetch(ctx, `${ctx.consoleApi}/vibe/whoami`, {
+    headers: { authorization: `Bearer ${key}` },
     signal: AbortSignal.timeout(8_000),
   })
   if (!response.ok) {
@@ -273,6 +302,53 @@ function createPluginFetch({ key, options, transport }) {
   }
 }
 
+function resolveEngine(value) {
+  const normalized = String(value ?? '').trim().toLowerCase()
+  if (normalized === 'acp') return 'acp'
+  if (normalized === 'direct') return 'direct'
+  return 'auto'
+}
+
+function modelFromBody(body) {
+  let text = ''
+  if (typeof body === 'string') {
+    text = body
+  } else if (body instanceof Uint8Array) {
+    try {
+      text = new TextDecoder().decode(body)
+    } catch {
+      return ''
+    }
+  } else if (body instanceof ArrayBuffer) {
+    try {
+      text = new TextDecoder().decode(new Uint8Array(body))
+    } catch {
+      return ''
+    }
+  }
+  if (!text) return ''
+  try {
+    const parsed = JSON.parse(text)
+    return typeof parsed?.model === 'string' ? parsed.model : ''
+  } catch {
+    return ''
+  }
+}
+
+function jsonErrorResponse(error, overrideStatus) {
+  const status = overrideStatus ?? (Number(error?.status) >= 400 ? Number(error.status) : 500)
+  return new Response(JSON.stringify({
+    error: {
+      message: error?.message ?? String(error),
+      type: error?.code ?? 'provider_error',
+      code: error?.code ?? 'provider_error',
+    },
+  }), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8' },
+  })
+}
+
 function createAcpFetch({ bridge, fallback }) {
   return async function acpFetch(input, init = {}) {
     const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
@@ -300,17 +376,79 @@ function createAcpFetch({ bridge, fallback }) {
         signal: init.signal ?? request?.signal,
       })
     } catch (error) {
-      const status = Number(error?.status) >= 400 ? Number(error.status) : 500
-      return new Response(JSON.stringify({
-        error: {
-          message: error?.message ?? String(error),
-          type: error?.code ?? 'provider_error',
-          code: error?.code ?? 'provider_error',
-        },
-      }), {
-        status,
-        headers: { 'content-type': 'application/json; charset=utf-8' },
-      })
+      return jsonErrorResponse(error)
+    }
+  }
+}
+
+function createAutoFetch({
+  bridgeFor,
+  directFetch,
+  shouldUseDirect,
+  onAcpQuotaExhausted,
+  onAcpUnavailable,
+  onAcpSuccess,
+  log,
+}) {
+  return async function autoFetch(input, init = {}) {
+    const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
+    const url = request ? request.url : String(input)
+    const method = init.method ?? request?.method ?? 'POST'
+    const headers = init.headers ?? request?.headers
+    const signal = init.signal ?? request?.signal
+    let body = init.body
+    if (body === undefined && request && method !== 'GET' && method !== 'HEAD') {
+      body = await request.clone().arrayBuffer()
+    }
+    if (!/\/chat\/completions(?:\?|$)/i.test(url)) {
+      return directFetch(url, { ...init, method, body, headers, signal })
+    }
+    if (body && typeof body === 'object' && typeof body.getReader === 'function') {
+      body = await new Response(body).arrayBuffer()
+    }
+    const sendInit = { ...init, method, body, headers, signal }
+    const model = modelFromBody(body)
+    if (shouldUseDirect?.({ model })) {
+      return directFetch(url, sendInit)
+    }
+
+    let bridge
+    try {
+      bridge = bridgeFor()
+    } catch (error) {
+      if (error?.code === 'ACP_UNAVAILABLE' || error?.code === 'ENOENT') {
+        onAcpUnavailable?.(error)
+        log?.('warn', `vibe-acp unavailable (${error?.message ?? error}); falling back to direct Platform API credits`)
+        return directFetch(url, sendInit)
+      }
+      return jsonErrorResponse(error)
+    }
+
+    try {
+      const response = await bridge.fetch(url, sendInit)
+      if (response?.status === 402) {
+        await response.body?.cancel?.().catch?.(() => {})
+        onAcpQuotaExhausted?.({ status: 402, code: 'QUOTA', message: 'ACP returned 402' })
+        log?.('info', 'ACP returned 402; falling back to direct Platform API credits')
+        return directFetch(url, sendInit)
+      }
+      onAcpSuccess?.()
+      return response
+    } catch (error) {
+      if (signal?.aborted || error?.code === 'ABORTED' || error?.status === 499) {
+        return jsonErrorResponse(error, 499)
+      }
+      if (error?.status === 402 || error?.code === 'QUOTA' || error?.code === 'AUTH_OR_QUOTA') {
+        onAcpQuotaExhausted?.(error)
+        log?.('info', `ACP returned 402 (${error?.message ?? error}); falling back to direct Platform API credits`)
+        return directFetch(url, sendInit)
+      }
+      if (error?.code === 'ACP_UNAVAILABLE' || error?.code === 'ENOENT') {
+        onAcpUnavailable?.(error)
+        log?.('warn', `vibe-acp unavailable (${error?.message ?? error}); falling back to direct Platform API credits`)
+        return directFetch(url, sendInit)
+      }
+      return jsonErrorResponse(error)
     }
   }
 }
@@ -318,9 +456,9 @@ function createAcpFetch({ bridge, fallback }) {
 // ---- the plugin ----
 
 export async function server(input = {}, options = {}) {
-  const baseUrl = baseUrlOf(options)
-  const consoleBase = options.consoleBase ?? DEFAULT_CONSOLE_BASE
-  const engine = options.engine === 'acp' ? 'acp' : 'direct'
+  const baseUrl = baseUrlOf({ baseUrl: options.baseUrl ?? process.env.MISTRAL_VIBE_API_BASE })
+  const consoleBase = options.consoleBase ?? process.env.MISTRAL_VIBE_CONSOLE_API ?? DEFAULT_CONSOLE_BASE
+  const engine = resolveEngine(options.engine)
   // Two entries of this plugin can be loaded side by side (one ACP, one
   // direct) as long as each names its own provider id. The id is what the
   // host keys authentication, config and the provider registry by.
@@ -366,14 +504,19 @@ export async function server(input = {}, options = {}) {
   // sign-in flow too. A test-supplied fetch is the transport's impl.
   const httpFetch = (url, init) => transport.fetch(url, init)
 
+  const signInUserAgent = options.signInUserAgent ?? options.userAgent ?? (process.env.MISTRAL_VIBE_UA || DEFAULT_SIGN_IN_UA)
+  const optPollMs = Number(options.pollEveryMs)
+  const envPollMs = Number(process.env.MISTRAL_VIBE_POLL_MS)
+  const pollEveryMs = Number.isFinite(optPollMs) && optPollMs > 0
+    ? optPollMs
+    : (Number.isFinite(envPollMs) && envPollMs > 0 ? envPollMs : POLL_EVERY_MS)
+
   const signInCtx = {
     fetch: httpFetch,
     consoleApi: consoleApiOf({ consoleBase }),
-    userAgent: options.userAgent,
-    pollEveryMs:
-      Number.isFinite(Number(options.pollEveryMs)) && Number(options.pollEveryMs) > 0
-        ? Number(options.pollEveryMs)
-        : POLL_EVERY_MS,
+    userAgent: signInUserAgent,
+    pollEveryMs,
+    log,
   }
 
   const keyTypes = new Map()
@@ -384,7 +527,9 @@ export async function server(input = {}, options = {}) {
     const value = await identifyKey(key, {
       consoleBase,
       fetch: httpFetch,
-      userAgent: options.userAgent,
+      userAgent: signInUserAgent,
+      extraHeaders: { connection: 'close' },
+      keepalive: false,
       timeoutMs: options.whoamiTimeoutMs,
     })
     const retryTtl = Number.isFinite(Number(options.whoamiRetryMs)) && Number(options.whoamiRetryMs) >= 0
@@ -403,6 +548,29 @@ export async function server(input = {}, options = {}) {
     includeApiSurface: options.includeApiSurface,
     modelsTimeoutMs: options.modelsTimeoutMs,
   })
+
+  const acpFallbackCooldownMs = Number.isFinite(Number(options.acpFallbackCooldownMs)) && Number(options.acpFallbackCooldownMs) >= 0
+    ? Number(options.acpFallbackCooldownMs)
+    : ACP_FALLBACK_COOLDOWN_MS
+  const acpQuotaBlockedUntil = new Map()
+  const poolStates = new Map()
+  let acpUnavailableUntil = 0
+  let acpBinaryProbe = null
+  const setBounded = (map, mapKey, mapValue) => {
+    if (map.has(mapKey)) map.delete(mapKey)
+    map.set(mapKey, mapValue)
+    if (map.size > 32) map.delete(map.keys().next().value)
+  }
+  const isAcpUsableNow = () => {
+    const now = Date.now()
+    if (now < acpUnavailableUntil) return false
+    if (typeof options.vibeAcpAvailable === 'function') return Boolean(options.vibeAcpAvailable())
+    if (typeof options.vibeAcpAvailable === 'boolean') return options.vibeAcpAvailable
+    if (acpBinaryProbe && acpBinaryProbe.until > now) return acpBinaryProbe.value
+    const value = isVibeAcpAvailable(options.vibeAcpPath)
+    acpBinaryProbe = { value, until: now + ACP_PROBE_TTL_MS }
+    return value
+  }
 
   const acpBridges = new Map()
   const maxBridges = Number(options.maxBridges) > 0 ? Number(options.maxBridges) : 4
@@ -430,6 +598,7 @@ export async function server(input = {}, options = {}) {
       apiKey: key,
       options: {
         ...options,
+        baseUrl,
         proxyUrl: resolvedProxy.proxy ?? 'none',
         noProxy: resolvedProxy.bypass.join(','),
       },
@@ -443,15 +612,14 @@ export async function server(input = {}, options = {}) {
     async config(cfg) {
       cfg.provider ??= {}
       const was = cfg.provider[providerId] ?? {}
+      const defaultName = engine === 'acp'
+        ? (providerId === PROVIDER ? 'Mistral Vibe (ACP · $300)' : `Mistral Vibe (ACP · ${providerId})`)
+        : engine === 'direct'
+          ? (providerId === PROVIDER ? 'Mistral Vibe' : 'Mistral Vibe (API)')
+          : (providerId === PROVIDER ? 'Mistral Vibe (Auto)' : `Mistral Vibe (Auto · ${providerId})`)
       cfg.provider[providerId] = {
         ...was,
-        name:
-          options.providerName
-          || (engine === 'acp'
-            ? (providerId === PROVIDER ? 'Mistral Vibe (ACP · $300)' : `Mistral Vibe (ACP · ${providerId})`)
-            : providerId === PROVIDER
-              ? 'Mistral Vibe'
-              : 'Mistral Vibe (API)'),
+        name: options.providerName || defaultName,
         npm: '@ai-sdk/openai-compatible',
         api: baseUrl,
         models: was.models ?? cloneStaticModels(),
@@ -605,6 +773,19 @@ export async function server(input = {}, options = {}) {
             userAgent: options.userAgent,
             timeoutMs: options.billingTimeoutMs,
           })
+          const vibePayg =
+            billing?.subscription?.vibe_payg_enabled === true
+            || billing?.budget?.vibe_budget?.payg_enabled === true
+          const vibeExhausted = isPoolExhausted(billing?.budget?.vibe_budget, vibePayg)
+          const apiHasQuota = hasRemainingQuota(billing?.budget?.api_budget)
+          setBounded(poolStates, key, { vibeExhausted, apiHasQuota, updatedAt: Date.now() })
+          if (billing?.budget?.vibe_budget && !vibeExhausted) {
+            acpQuotaBlockedUntil.delete(key)
+          }
+          if (engine === 'auto') {
+            const counting = selectAutoCountingPool(billing, info, { acpAvailable: isAcpUsableNow() })
+            return usageFromBilling(billing, info, { counting })
+          }
           return usageFromBilling(billing, info)
         } catch (error) {
           return { error: `Mistral billing read failed: ${error?.message ?? error}`, windows: [] }
@@ -615,12 +796,49 @@ export async function server(input = {}, options = {}) {
         const auth = await getAuth()
         const key = keyOf(auth)
         if (!key) return {}
+        const directFetch = createPluginFetch({ key, options, transport })
         if (engine === 'acp') {
-          const directFetch = createPluginFetch({ key, options, transport })
           return {
             baseURL: baseUrl,
             apiKey: key,
             fetch: createAcpFetch({ bridge: acpFor(key), fallback: directFetch }),
+          }
+        }
+        if (engine === 'auto') {
+          const skipFor = ({ model }) => {
+            if (isApiSurfaceModel(model)) return 'api-surface-model'
+            if (keyTypes.get(key)?.value?.keyType === 'api') return 'api-key'
+            if (!isAcpUsableNow()) return 'acp-unavailable'
+            const now = Date.now()
+            if (now < (acpQuotaBlockedUntil.get(key) ?? 0)) return 'acp-quota-cooldown'
+            const ps = poolStates.get(key)
+            if (ps && now - ps.updatedAt < acpFallbackCooldownMs && ps.vibeExhausted && ps.apiHasQuota) {
+              return 'vibe-pool-exhausted'
+            }
+            return ''
+          }
+          return {
+            baseURL: baseUrl,
+            apiKey: key,
+            fetch: createAutoFetch({
+              bridgeFor: () => acpFor(key),
+              directFetch,
+              shouldUseDirect: skipFor,
+              onAcpQuotaExhausted: () => {
+                if (acpFallbackCooldownMs > 0) {
+                  setBounded(acpQuotaBlockedUntil, key, Date.now() + acpFallbackCooldownMs)
+                }
+              },
+              onAcpUnavailable: () => {
+                if (acpFallbackCooldownMs > 0) {
+                  acpUnavailableUntil = Date.now() + acpFallbackCooldownMs
+                }
+              },
+              onAcpSuccess: () => {
+                acpQuotaBlockedUntil.delete(key)
+              },
+              log,
+            }),
           }
         }
         return {
@@ -628,7 +846,7 @@ export async function server(input = {}, options = {}) {
           apiKey: key,
           // the fetch below re-signs each request, so a rotated key or a
           // header the SDK added can never win over the account's own
-          fetch: createPluginFetch({ key, options, transport }),
+          fetch: directFetch,
         }
       },
     },
@@ -650,6 +868,13 @@ export async function server(input = {}, options = {}) {
       output.headers['x-affinity'] = chatInput.sessionID
       output.headers['x-session-id'] = chatInput.sessionID
     },
+
+    async dispose() {
+      for (const bridge of acpBridges.values()) {
+        await bridge.dispose?.().catch?.(() => {})
+      }
+      acpBridges.clear()
+    },
   }
 }
 
@@ -657,11 +882,16 @@ export default { id: PROVIDER, server }
 
 // for tests
 export const _internal = {
+  DEFAULT_SIGN_IN_UA,
   startSignIn,
   pollSignIn,
   exchangeSignIn,
+  signInHeaders,
   rateLimitWaitMs,
   keyOf,
+  resolveEngine,
+  modelFromBody,
   createAcpFetch,
+  createAutoFetch,
   STATIC_VIBE_MODELS,
 }

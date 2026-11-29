@@ -252,6 +252,9 @@ function mapError(error) {
   const rpc = error?.rpc
   const code = Number(rpc?.code)
   const message = String(rpc?.message ?? error?.message ?? error ?? 'Mistral Vibe ACP failed')
+  if (error?.code === 'ENOENT' || error?.cause?.code === 'ENOENT' || /\bENOENT\b/i.test(message)) {
+    return new AcpError(message, 'ACP_UNAVAILABLE', 503)
+  }
   if (code === -32000) return new AcpError(message, 'AUTH_OR_QUOTA', 402)
   if (code === -31001) return new AcpError(message, 'RATE_LIMIT', 429)
   if (code === -31004) return new AcpError(message, 'CONTEXT_WINDOW', 400)

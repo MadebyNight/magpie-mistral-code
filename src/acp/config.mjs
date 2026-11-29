@@ -4,9 +4,9 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { accessSync, chmodSync, constants as fsConstants, copyFileSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { STATIC_VIBE_MODELS } from '../core.mjs'
 import { LOOPBACK_NO_PROXY, PROXY_VARS, parseNoProxy, resolveProxy } from '../proxy.mjs'
 
@@ -258,19 +258,69 @@ export function buildChildEnv({ vibeHome, apiKey, proxyUrl, noProxy, base = proc
   return env
 }
 
-export function resolveVibeAcp(explicit) {
-  const configured = String(explicit || process.env.VIBE_ACP_CMD || '').trim()
+export function isExecutableFile(filePath, platform = process.platform) {
+  if (!filePath) return false
+  try {
+    if (!existsSync(filePath) || !statSync(filePath).isFile()) return false
+    if (platform !== 'win32') accessSync(filePath, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function findExecutableInPath(cmd, { env = process.env, platform = process.platform } = {}) {
+  const raw = String(cmd ?? '').trim()
+  if (!raw) return undefined
+  if (raw.includes('/') || raw.includes('\\')) {
+    return isExecutableFile(raw, platform) ? raw : undefined
+  }
+  const pathEnv = String(env.PATH ?? env.Path ?? '')
+  const sep = platform === 'win32' ? ';' : delimiter
+  const dirs = pathEnv.split(sep).map((dir) => dir.trim()).filter(Boolean)
+  const hasExt = platform === 'win32' && /\.[A-Za-z0-9]+$/.test(raw)
+  const exts = platform === 'win32' && !hasExt
+    ? String(env.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').map((ext) => ext.trim()).filter(Boolean)
+    : ['']
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = join(dir, `${raw}${ext}`)
+      if (isExecutableFile(candidate, platform)) return candidate
+    }
+  }
+  return undefined
+}
+
+export function resolveVibeAcp(explicit, { env = process.env, platform = process.platform, home = homedir() } = {}) {
+  const configured = String(explicit || env.VIBE_ACP_CMD || '').trim()
   if (configured) return configured
-  if (process.platform === 'win32') {
+  const inPath = findExecutableInPath('vibe-acp', { env, platform })
+  if (inPath) return inPath
+  if (platform === 'win32') {
     try {
       const found = spawnSync('where.exe', ['vibe-acp'], { encoding: 'utf8', windowsHide: true, timeout: 5_000 })
       const line = String(found.stdout || '').split(/\r?\n/).map((s) => s.trim()).find(Boolean)
       if (line) return line
     } catch {
-      // fall through to PATH
+      // fall through to standard install paths
     }
+    const localExe = join(home, '.local', 'bin', 'vibe-acp.exe')
+    if (isExecutableFile(localExe, platform)) return localExe
+    return 'vibe-acp'
+  }
+  for (const candidate of [
+    join(home, '.local', 'bin', 'vibe-acp'),
+    '/opt/homebrew/bin/vibe-acp',
+    '/usr/local/bin/vibe-acp',
+  ]) {
+    if (isExecutableFile(candidate, platform)) return candidate
   }
   return 'vibe-acp'
+}
+
+export function isVibeAcpAvailable(explicit, opts = {}) {
+  const resolved = resolveVibeAcp(explicit, opts)
+  return Boolean(findExecutableInPath(resolved, opts))
 }
 
 export function killTree(child, { force = false } = {}) {
