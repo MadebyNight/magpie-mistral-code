@@ -220,6 +220,7 @@ class Conversation {
     this.effort = undefined
     this.fingerprint = undefined
     this.knownDigests = undefined
+    this.prevDigests = undefined
     this.issuedIds = new Set()
     this.tools = []
     this.turn = undefined
@@ -346,13 +347,13 @@ export class AcpBridge {
       if (conv.turn?.pendingCalls.size > 0) {
         const same = conv.fingerprint === fingerprint && conv.alive && conv.sessionId
         if (same && historyPrefixIntact(conv.knownDigests, split.messages) && this.#deliverToolResults(conv, split.messages)) {
+          conv.prevDigests = conv.knownDigests
           conv.knownDigests = split.messages.map(digestMessage)
           return this.#response(conv, conv.turn, request, { signal, release })
         }
         this.#reset(conv)
       } else if (conv.turn) {
-        conv.turn.abandon('Superseded by a newer request')
-        this.#reset(conv)
+        this.#abandonTurn(conv, conv.turn, 'Superseded by a newer request')
       }
 
       let plan = this.#planPrompt(conv, fingerprint, split.messages)
@@ -370,6 +371,7 @@ export class AcpBridge {
           ]
         : toPromptBlocks(plan.input, { supportsImages: spec.supportsImages })
 
+      conv.prevDigests = conv.knownDigests
       conv.knownDigests = split.messages.map(digestMessage)
       conv.issuedIds.clear()
       conv.turn = undefined
@@ -379,7 +381,10 @@ export class AcpBridge {
       return await this.#response(conv, turn, request, { signal, release, awaitFirst: true })
     } catch (error) {
       release()
-      if (conv) this.#reset(conv)
+      if (conv) {
+        if (this.#isFatal(error)) this.#reset(conv)
+        else this.#abandonTurn(conv, conv.turn, 'The request failed; the session stays warm for a retry.')
+      }
       throw mapError(error)
     }
   }
@@ -545,11 +550,51 @@ export class AcpBridge {
     const sessionId = conv.sessionId
     peer.request('session/prompt', { sessionId, prompt: blocks }).then(
       (result) => turn.done(result),
-      (error) => {
-        turn.fail(error)
-        conv.alive = false
-      },
+      (error) => turn.fail(error),
     )
+  }
+
+  // Only transport-level breakage makes the child unusable. Upstream and
+  // client-side conditions (499/429/402/timeouts) leave the child alive so a
+  // retry resumes on the warm session instead of cold-starting a new child.
+  #isFatal(error) {
+    const mapped = error instanceof AcpError ? error : mapError(error)
+    if (mapped.code === 'ACP_CLOSED') return true
+    switch (mapped.code) {
+      case 'ABORTED':
+      case 'TIMEOUT':
+      case 'RATE_LIMIT':
+      case 'QUOTA':
+      case 'AUTH':
+      case 'AUTH_OR_QUOTA':
+      case 'CONTEXT_WINDOW':
+      case 'REFUSAL':
+      case 'EMPTY_RESPONSE':
+      case 'MAX_SESSIONS':
+      case 'BAD_REQUEST':
+        return false
+      default:
+        return true
+    }
+  }
+
+  // Drop a turn without killing the child: parked calls get errors, the child
+  // is asked to stop generating, and the digest cursor rolls back so a retry
+  // re-prompts the live session instead of rebuilding from scratch.
+  #abandonTurn(conv, turn, reason) {
+    if (!conv || !turn || conv.turn !== turn) return
+    turn.abandon(reason)
+    if (!turn.settled) {
+      try {
+        if (conv.sessionId && conv.peer && !conv.peer.isClosed) {
+          conv.peer.notify('session/cancel', { sessionId: conv.sessionId })
+        }
+      } catch {
+        // best effort
+      }
+    }
+    conv.turn = undefined
+    conv.knownDigests = conv.prevDigests
   }
 
   #permission(conv, method, params) {
@@ -661,19 +706,21 @@ export class AcpBridge {
       const first = await this.#nextEvent(turn, signal, this.#firstOutputMs())
       if (first.kind === 'error') {
         release()
-        this.#reset(conv)
+        if (this.#isFatal(first.error)) this.#reset(conv)
+        else this.#abandonTurn(conv, turn, 'The request failed; the session stays warm for a retry.')
         throw mapError(first.error)
       }
       if (first.kind === 'done' && !turn.produced) {
         release()
-        this.#reset(conv)
+        this.#abandonTurn(conv, turn, 'The ACP turn ended without output')
         throw new AcpError('Mistral Vibe ACP ended the turn without output', 'EMPTY_RESPONSE', 502)
       }
       if (!request.stream) {
         const collected = await this.#collect(conv, turn, first, signal)
         release()
         if (collected.error) {
-          this.#reset(conv)
+          if (this.#isFatal(collected.error)) this.#reset(conv)
+          else this.#abandonTurn(conv, turn, 'The request failed; the session stays warm for a retry.')
           throw mapError(collected.error)
         }
         if (collected.park) {
@@ -715,7 +762,8 @@ export class AcpBridge {
       const collected = await this.#collect(conv, turn, undefined, signal)
       release()
       if (collected.error) {
-        this.#reset(conv)
+        if (this.#isFatal(collected.error)) this.#reset(conv)
+        else this.#abandonTurn(conv, turn, 'The request failed; the session stays warm for a retry.')
         throw mapError(collected.error)
       }
       if (collected.park) {
@@ -775,29 +823,20 @@ export class AcpBridge {
     const encoder = new TextEncoder()
     const iterator = this.#chunks(turn, first, { id, model, signal, release, onFinish, conv })
     return new ReadableStream({
-      async pull(controller) {
+      pull: async (controller) => {
         try {
           const { value, done } = await iterator.next()
           if (done) controller.close()
           else controller.enqueue(encoder.encode(value))
         } catch (error) {
-          if (conv) this.#reset(conv)
           controller.error(mapError(error))
         }
       },
-      cancel(reason) {
+      cancel: (reason) => {
+        this.#abandonTurn(conv, turn, reason instanceof Error ? reason.message : 'Client closed the stream')
         iterator.return?.()
-        turn.abandon(reason instanceof Error ? reason.message : 'Client closed the stream')
-        try {
-          if (conv?.sessionId && conv.peer && !conv.peer.isClosed) {
-            conv.peer.notify('session/cancel', { sessionId: conv.sessionId })
-          }
-        } catch {
-          // best effort
-        }
         release()
         onFinish?.()
-        if (conv) this.#reset(conv)
       },
     })
   }
@@ -880,6 +919,10 @@ export class AcpBridge {
         }
         event = undefined
       }
+    } catch (error) {
+      if (this.#isFatal(error)) this.#reset(conv)
+      else this.#abandonTurn(conv, turn, 'The stream failed; the session stays warm for a retry.')
+      throw error
     } finally {
       release()
       onFinish?.()
@@ -946,6 +989,7 @@ export class AcpBridge {
     conv.serverName = undefined
     conv.fingerprint = undefined
     conv.knownDigests = undefined
+    conv.prevDigests = undefined
     conv.issuedIds.clear()
     conv.tools = []
     if (conv.runnerDir) {

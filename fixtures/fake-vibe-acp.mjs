@@ -13,6 +13,7 @@ let buffer = ''
 let mcp = null
 let promptSeq = 0
 let requestSeq = 1
+let cancelled = false
 const pending = new Map()
 
 function send(value) {
@@ -67,6 +68,23 @@ async function prompt(rpcId, params) {
   const turn = ++promptSeq
   if (text.includes('TRIGGER_402')) {
     send({ id: rpcId, error: { code: -32000, message: 'Provider billing denied (HTTP 402): API budget exhausted' } })
+    return
+  }
+
+  if (text.includes('TRIGGER_SLOW')) {
+    notify('session/update', {
+      sessionId: 'fake-session',
+      update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } },
+    })
+    const started = Date.now()
+    while (!cancelled && Date.now() - started < 10_000) {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    notify('session/update', {
+      sessionId: 'fake-session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `slow:turn=${turn}` } },
+    })
+    send({ id: rpcId, result: { stopReason: 'end_turn', usage: { inputTokens: 60, outputTokens: 6 } } })
     return
   }
 
@@ -165,7 +183,10 @@ async function handle(message) {
     }
     return
   }
-  if (message.method === 'session/cancel') return
+  if (message.method === 'session/cancel') {
+    cancelled = true
+    return
+  }
   const id = message.id
   if (id === undefined || id === null) return
 

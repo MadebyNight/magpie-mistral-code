@@ -170,6 +170,11 @@ So a blank `proxyUrl` means "auto": change the Clash port, switch clients or ena
 magpie group set <group> stays=session
 ```
 
+Since v0.1.3, client cancels (499) and transient upstream errors (429, timeouts,
+rate limits) no longer kill the ACP child: an abandoned turn only rolls back the
+local cursor, and a retry resumes on the same warm session instead of
+cold-starting and replaying the whole context.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -179,6 +184,7 @@ magpie group set <group> stays=session
 | `MAX_SESSIONS` | 4 concurrent ACP children is the default; lower `maxSessions`, or let idle sessions expire through `sessionTtlMs` |
 | 403 on `/billing/budget` | expected without the org-usage permission; the card shows the plan only |
 | 429 | Magpie's own retry semantics apply; the plugin invents no cooldown |
+| 499 / session interruptions | the client canceled the call or hit its own timeout (most cancels arrive in <200ms per the gateway log; the upstream never sees a reason); since v0.1.3 the ACP child stays warm and retries resume on the same session |
 | Timeouts | raise `firstOutputMs` / `idleMs` and check the proxy is reachable; a timeout before any byte is `TRANSPORT_TIMEOUT_FIRST_OUTPUT`, a stalled stream `TRANSPORT_TIMEOUT_IDLE` |
 | Proxy ignored | check the `proxy: <source> <url>` log line — only `option` / `environment` / `windows` (plus `system` for a forced probe) count as a hit; a PAC-only system proxy is not parsed and goes direct, so set `proxyUrl` when unsure. On Node, `undici` is still required |
 | Stale quota card | GUI cache; reopen the settings page or restart the Magpie plugin host |

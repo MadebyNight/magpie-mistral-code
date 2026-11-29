@@ -393,3 +393,89 @@ test('bridges reuse a deterministic server name and storage root per key', () =>
   assert.equal(stableSessionsDir('key-a', base), stableSessionsDir('key-a', base))
   assert.notEqual(stableSessionsDir('key-a', base), stableSessionsDir('key-b', base))
 })
+
+test('ACP keeps the child warm when the client cancels the stream mid-turn', async () => {
+  const acp = bridge()
+  try {
+    const warm = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'cancel-1',
+      payload: payload({ messages: [{ role: 'user', content: 'warm up' }] }),
+    }))
+    assert.equal(warm.status, 200)
+    assert.match(await warm.text(), /ok:turn=1/)
+
+    const slow = payload({
+      messages: [
+        { role: 'user', content: 'warm up' },
+        { role: 'user', content: 'TRIGGER_SLOW' },
+      ],
+    })
+    const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'cancel-1',
+      payload: slow,
+    }))
+    const reader = res.body.getReader()
+    await reader.read()
+    await reader.cancel(new Error('client went away'))
+
+    await new Promise((resolve) => setTimeout(resolve, 250))
+
+    const retry = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'cancel-1',
+      payload: slow,
+    }))
+    assert.equal(retry.status, 200)
+    const text = await retry.text()
+    assert.match(text, /slow:turn=3/)
+    assert.match(text, /"finish_reason":"stop"/)
+    assert.equal(acp.stats.activeRequests, 0)
+    assert.equal(acp.stats.live, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('ACP keeps the child warm when the caller aborts mid-turn', async () => {
+  const acp = bridge()
+  try {
+    const warm = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'abort-1',
+      payload: payload({ messages: [{ role: 'user', content: 'warm up' }] }),
+    }))
+    assert.equal(warm.status, 200)
+    assert.match(await warm.text(), /ok:turn=1/)
+
+    const slow = payload({
+      messages: [
+        { role: 'user', content: 'warm up' },
+        { role: 'user', content: 'TRIGGER_SLOW' },
+      ],
+    })
+    const abortCtl = new AbortController()
+    const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', {
+      ...request({ session: 'abort-1', payload: slow }),
+      signal: abortCtl.signal,
+    })
+    const reader = res.body.getReader()
+    setTimeout(() => abortCtl.abort(new DOMException('cancelled mid-turn', 'AbortError')), 30)
+    await assert.rejects(
+      (async () => {
+        while (!(await reader.read()).done) {}
+      })(),
+      (error) => error?.code === 'ABORTED',
+    )
+
+    await new Promise((resolve) => setTimeout(resolve, 250))
+
+    const retry = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'abort-1',
+      payload: slow,
+    }))
+    assert.equal(retry.status, 200)
+    assert.match(await retry.text(), /slow:turn=3/)
+    assert.equal(acp.stats.activeRequests, 0)
+    assert.equal(acp.stats.live, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
