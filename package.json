@@ -1,6 +1,6 @@
 {
   "name": "@solary/magpie-mistral-vibe",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Mistral Vibe provider for Magpie: auto Plan ($300 ACP) + Platform API credits ($30 direct) routing, OAuth 429 resilience, Vibe-surface models, dual-pool usage.",
   "type": "module",
   "main": "./index.mjs",

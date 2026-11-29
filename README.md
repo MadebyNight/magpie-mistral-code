@@ -175,6 +175,11 @@ magpie group set <group> stays=session
 同一个温热子进程，前缀缓存与进程都保持热态；超过 1 MiB 的重放会显式返回 413
 REPLAY_OVERFLOW，不再静默截断把模型留在残缺上下文里。
 
+从 v0.1.5 起，两个残留边界也收口：温热子进程自身上下文顶满（上游返回
+CONTEXT_WINDOW / -31004）时自动冷重建干净的子进程，不再在满载会话上反复重试陷入
+死循环；增量续跑路径里放不进 1 MiB 提示预算的单条超长消息同样返回 413
+REPLAY_OVERFLOW 拒收，与重放路径口径一致，不再静默截断。
+
 ## 排错
 
 | 现象 | 处理 |
@@ -185,7 +190,7 @@ REPLAY_OVERFLOW，不再静默截断把模型留在残缺上下文里。
 | `/billing/budget` 403 | 缺少组织用量权限时的预期行为，卡片只显示套餐 |
 | 429 | 走 Magpie 自己的重试语义，插件不发明冷却 |
 | 499 / 会话中断 | 客户端主动取消或其自身超时（网关日志里多数 <200ms 撤回，上游看不到原因）；v0.1.3 起不再杀 ACP 子进程，重试在温热会话上续跑 |
-| 413 REPLAY_OVERFLOW | 客户端压缩后的历史超过 1 MiB 重放预算；在客户端侧进一步精简历史后重试，子进程与缓存保持热态 |
+| 413 REPLAY_OVERFLOW | 客户端压缩后的历史超过 1 MiB 重放预算，或增量路径单条消息放不进 1 MiB 提示预算；在客户端侧进一步精简后重试，子进程与缓存保持热态 |
 | 超时 | 调大 `firstOutputMs` / `idleMs`；首字节前超时是 `TRANSPORT_TIMEOUT_FIRST_OUTPUT`，流卡住是 `TRANSPORT_TIMEOUT_IDLE`；也要确认代理可达 |
 | 代理没生效 | 先看日志里的 `proxy: <source> <url>`，只有 `option` / `environment` / `windows` 才算命中；只配了 PAC 的系统代理不解析，会按直连处理，不确定就直接填 `proxyUrl`。Node 下还需要装 `undici` |
 | 面板还是旧额度 | GUI 缓存，重开设置页或重启 Magpie 插件宿主 |

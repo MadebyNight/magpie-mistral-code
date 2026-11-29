@@ -72,6 +72,11 @@ async function prompt(rpcId, params) {
     return
   }
 
+  if (text.includes('TRIGGER_CONTEXT_WINDOW')) {
+    send({ id: rpcId, error: { code: -31004, message: 'Prompt exceeds the context window' } })
+    return
+  }
+
   if (text.includes('TRIGGER_SLOW')) {
     const slowTurn = ++slowSeq
     const ignoreCancel = text.includes('IGNORE_CANCEL')
