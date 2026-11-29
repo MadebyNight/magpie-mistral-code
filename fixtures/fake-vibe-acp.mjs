@@ -13,6 +13,7 @@ let buffer = ''
 let mcp = null
 let promptSeq = 0
 let requestSeq = 1
+let slowSeq = 0
 let cancelled = false
 const pending = new Map()
 
@@ -72,13 +73,23 @@ async function prompt(rpcId, params) {
   }
 
   if (text.includes('TRIGGER_SLOW')) {
+    const slowTurn = ++slowSeq
+    const ignoreCancel = text.includes('IGNORE_CANCEL')
+    cancelled = false
     notify('session/update', {
       sessionId: 'fake-session',
       update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'thinking' } },
     })
-    const started = Date.now()
-    while (!cancelled && Date.now() - started < 10_000) {
-      await new Promise((resolve) => setTimeout(resolve, 10))
+    if (slowTurn === 1) {
+      const started = Date.now()
+      while ((!cancelled || ignoreCancel) && Date.now() - started < 10_000) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      if (cancelled) {
+        // Simulate real vibe-acp teardown latency after session/cancel so
+        // immediate-retry tests exercise activePrompt settle-waiting.
+        await new Promise((resolve) => setTimeout(resolve, 40))
+      }
     }
     notify('session/update', {
       sessionId: 'fake-session',

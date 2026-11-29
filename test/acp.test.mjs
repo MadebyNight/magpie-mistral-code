@@ -418,8 +418,6 @@ test('ACP keeps the child warm when the client cancels the stream mid-turn', asy
     await reader.read()
     await reader.cancel(new Error('client went away'))
 
-    await new Promise((resolve) => setTimeout(resolve, 250))
-
     const retry = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
       session: 'cancel-1',
       payload: slow,
@@ -465,14 +463,44 @@ test('ACP keeps the child warm when the caller aborts mid-turn', async () => {
       (error) => error?.code === 'ABORTED',
     )
 
-    await new Promise((resolve) => setTimeout(resolve, 250))
-
     const retry = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
       session: 'abort-1',
       payload: slow,
     }))
     assert.equal(retry.status, 200)
     assert.match(await retry.text(), /slow:turn=3/)
+    assert.equal(acp.stats.activeRequests, 0)
+    assert.equal(acp.stats.live, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('ACP recycles the child if an abandoned prompt fails to settle in time', async () => {
+  const acp = bridge({ cancelSettleMs: 50 })
+  try {
+    const abortCtl = new AbortController()
+    const slow = payload({ messages: [{ role: 'user', content: 'TRIGGER_SLOW IGNORE_CANCEL' }] })
+    const res = await acp.fetch('https://api.mistral.ai/v1/chat/completions', {
+      ...request({ session: 'stuck-1', payload: slow }),
+      signal: abortCtl.signal,
+    })
+    const reader = res.body.getReader()
+    setTimeout(() => abortCtl.abort(new DOMException('cancelled', 'AbortError')), 20)
+    await assert.rejects(
+      (async () => {
+        while (!(await reader.read()).done) {}
+      })(),
+      (error) => error?.code === 'ABORTED',
+    )
+
+    const retry = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'stuck-1',
+      payload: payload({ messages: [{ role: 'user', content: 'fresh child' }] }),
+    }))
+    assert.equal(retry.status, 200)
+    // Recycled child starts a fresh process at turn=1.
+    assert.match(await retry.text(), /ok:turn=1/)
     assert.equal(acp.stats.activeRequests, 0)
     assert.equal(acp.stats.live, 1)
   } finally {

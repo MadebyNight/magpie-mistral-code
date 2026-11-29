@@ -39,6 +39,7 @@ import {
 const DEFAULT_FIRST_OUTPUT_MS = 720_000
 const DEFAULT_SESSION_TTL_MS = 10 * 60 * 1_000
 const DEFAULT_RELAY_MS = 45_000
+const DEFAULT_CANCEL_SETTLE_MS = 5_000
 const DEFAULT_MAX_SESSIONS = 4
 const MAX_TOOL_TEXT_BYTES = 256 * 1024
 const PARK_SETTLE_MS = 150
@@ -224,6 +225,7 @@ class Conversation {
     this.issuedIds = new Set()
     this.tools = []
     this.turn = undefined
+    this.activePrompt = undefined
     this.generation = 0
     this.lastUsed = Date.now()
     this.alive = false
@@ -354,6 +356,19 @@ export class AcpBridge {
         this.#reset(conv)
       } else if (conv.turn) {
         this.#abandonTurn(conv, conv.turn, 'Superseded by a newer request')
+      }
+
+      if (conv.alive && conv.activePrompt) {
+        try {
+          const settleMs = Number(this.options.cancelSettleMs) > 0
+            ? Number(this.options.cancelSettleMs)
+            : DEFAULT_CANCEL_SETTLE_MS
+          await waitFor(conv.activePrompt, settleMs, signal)
+        } catch (error) {
+          if (signal?.aborted || error?.code === 'ABORTED') throw error
+          // Child did not finish unwinding the cancelled turn in time; recycle rather than overlap prompts.
+          this.#reset(conv)
+        }
       }
 
       let plan = this.#planPrompt(conv, fingerprint, split.messages)
@@ -548,10 +563,13 @@ export class AcpBridge {
   #prompt(conv, turn, blocks) {
     const peer = conv.peer
     const sessionId = conv.sessionId
-    peer.request('session/prompt', { sessionId, prompt: blocks }).then(
+    const pending = peer.request('session/prompt', { sessionId, prompt: blocks }).then(
       (result) => turn.done(result),
       (error) => turn.fail(error),
-    )
+    ).finally(() => {
+      if (conv.activePrompt === pending) conv.activePrompt = undefined
+    })
+    conv.activePrompt = pending
   }
 
   // Only transport-level breakage makes the child unusable. Upstream and
@@ -746,7 +764,7 @@ export class AcpBridge {
         }))
       }
       return new Response(this.#stream(turn, first, { id, model, signal, release, conv, onFinish: () => {
-        if (!turn.pendingCalls.size) conv.turn = undefined
+        if (conv.turn === turn && !turn.pendingCalls.size) conv.turn = undefined
         conv.lastUsed = Date.now()
       } }), {
         status: 200,
@@ -789,7 +807,7 @@ export class AcpBridge {
       }))
     }
     return new Response(this.#stream(turn, undefined, { id, model, signal, release, conv, onFinish: () => {
-      if (!turn.pendingCalls.size) conv.turn = undefined
+      if (conv.turn === turn && !turn.pendingCalls.size) conv.turn = undefined
       conv.lastUsed = Date.now()
     } }), {
       status: 200,
@@ -969,6 +987,7 @@ export class AcpBridge {
   #reset(conv) {
     conv.turn?.abandon('The ACP session was reset.')
     conv.turn = undefined
+    conv.activePrompt = undefined
     conv.alive = false
     if (conv.tenantKey) {
       this.bridge.revokeSession(conv.tenantKey)
