@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
+import { readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { AcpBridge } from '../src/acp/runtime.mjs'
-import { buildChildEnv } from '../src/acp/config.mjs'
+import { buildChildEnv, prepareVibeHome, stableSessionsDir } from '../src/acp/config.mjs'
 
 const here = fileURLToPath(new URL('.', import.meta.url))
 const fake = join(here, '..', 'fixtures', 'fake-vibe-acp.mjs')
@@ -17,6 +18,7 @@ function bridge(options = {}) {
       vibeAcpPath: process.execPath,
       vibeAcpArgs: [fake],
       sourceVibeHome: emptyHome,
+      sessionsDir: join(tmpdir(), 'magpie-acp-test-sessions'),
       firstOutputMs: 5_000,
       idleMs: 5_000,
       relayAfterMs: 1_000,
@@ -332,4 +334,45 @@ test('buildChildEnv stays direct when the option says none', () => {
   for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) assert.equal(env[key], undefined, key)
   const bypass = env.NO_PROXY.split(",")
   assert.ok(bypass.includes('127.0.0.1'), env.NO_PROXY)
+})
+
+test('prepareVibeHome pins the session storage root for prefix-cache hits', () => {
+  const sessions = join(tmpdir(), 'magpie-acp-prepare-sessions')
+  const first = join(tmpdir(), 'magpie-acp-prepare-a')
+  const second = join(tmpdir(), 'magpie-acp-prepare-b')
+  for (const dir of [first, second]) rmSync(dir, { recursive: true, force: true })
+  const shared = {
+    model: 'mistral-medium-latest',
+    effort: 'high',
+    serverName: 'magpie_deadbeef',
+    sessionsDir: sessions,
+  }
+  prepareVibeHome({ vibeHome: first, ...shared })
+  prepareVibeHome({ vibeHome: second, ...shared })
+  const firstConfig = readFileSync(join(first, 'config.toml'), 'utf8')
+  const secondConfig = readFileSync(join(second, 'config.toml'), 'utf8')
+  assert.equal(firstConfig, secondConfig)
+  assert.match(firstConfig, /\[session_logging\]\nenabled = true\nsave_dir = /)
+  assert.ok(firstConfig.includes(JSON.stringify(sessions)), firstConfig)
+  assert.match(firstConfig, /generate_titles = false/)
+  assert.equal(
+    readFileSync(join(first, 'prompts', 'magpie_bridge.md'), 'utf8'),
+    readFileSync(join(second, 'prompts', 'magpie_bridge.md'), 'utf8'),
+  )
+})
+
+test('bridges reuse a deterministic server name and storage root per key', () => {
+  const one = bridge()
+  const two = bridge()
+  const other = new AcpBridge({
+    apiKey: 'another-key',
+    options: { sessionsDir: join(tmpdir(), 'magpie-acp-other-sessions') },
+  })
+  assert.equal(one.serverName, two.serverName)
+  assert.notEqual(one.serverName, other.serverName)
+  assert.match(one.serverName, /^magpie_[0-9a-f]{8}$/)
+  assert.equal(one.sessionsDir, join(tmpdir(), 'magpie-acp-test-sessions'))
+  const base = join(tmpdir(), 'magpie-acp-storage-base')
+  assert.equal(stableSessionsDir('key-a', base), stableSessionsDir('key-a', base))
+  assert.notEqual(stableSessionsDir('key-a', base), stableSessionsDir('key-b', base))
 })

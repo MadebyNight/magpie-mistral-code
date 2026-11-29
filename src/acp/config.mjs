@@ -3,6 +3,7 @@
 // allowance) applies; nothing here imitates a client fingerprint.
 
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -70,19 +71,35 @@ export function sourceVibeHome() {
   return configured || join(homedir(), '.vibe')
 }
 
+/**
+ * A stable per-key session storage root. `vibe-acp` embeds the storage root
+ * and the plugin paths derived from it in the child's system prompt, so a
+ * fresh random temp dir per child rotates the prompt prefix and misses
+ * Mistral's prefix cache on every session. Keep it outside the runner temp
+ * dir (which the runtime deletes on reset) and key it by the API key so
+ * accounts stay isolated.
+ */
+export function stableSessionsDir(apiKey, baseDir) {
+  const keyId = createHash('sha256').update(String(apiKey ?? '')).digest('hex').slice(0, 16)
+  return join(baseDir || join(homedir(), '.magpie-mistral-pool'), keyId, 'sessions')
+}
+
 const tomlString = (value) => JSON.stringify(String(value ?? ''))
 const tomlArray = (items) => `[${items.map(tomlString).join(', ')}]`
 
 /**
  * Write a runner-local VIBE_HOME. The provider block points at api.mistral.ai
  * with the account key from the environment; the agent profile keeps only the
- * MCP bridge tools enabled.
+ * MCP bridge tools enabled. `sessionsDir` pins the CLI's session storage
+ * root: it lands in the system prompt, so it must be stable across children
+ * for Mistral's prefix cache to hit; title generation stays off.
  */
 export function prepareVibeHome({
   vibeHome,
   model,
   effort,
   serverName,
+  sessionsDir = join(vibeHome, 'session-logs'),
   baseUrl = 'https://api.mistral.ai/v1',
   sourceHome = sourceVibeHome(),
 }) {
@@ -144,7 +161,8 @@ export function prepareVibeHome({
     'enable = false',
     '',
     '[session_logging]',
-    'enabled = false',
+    'enabled = true',
+    `save_dir = ${tomlString(sessionsDir)}`,
     'generate_titles = false',
     '',
     '[[providers]]',

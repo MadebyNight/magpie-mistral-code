@@ -16,6 +16,7 @@ import {
   resolveEffort,
   resolveModelSpec,
   resolveVibeAcp,
+  stableSessionsDir,
   vibeGroupName,
 } from './config.mjs'
 import {
@@ -261,6 +262,13 @@ export class AcpBridge {
     this.apiKey = apiKey
     this.options = options
     this.log = log
+    // Both of these end up in the child's system prompt: the bridge prompt
+    // names the tool group, and the session storage root names the
+    // materialized plugin paths. Random per-child values would rotate the
+    // prompt prefix and miss Mistral's prefix cache on every new session.
+    const keyId = createHash('sha256').update(String(apiKey ?? '')).digest('hex')
+    this.serverName = `magpie_${keyId.slice(0, 8)}`
+    this.sessionsDir = String(options.sessionsDir || '').trim() || stableSessionsDir(apiKey)
     this.conversations = new Map()
     this.mutexes = new Map()
     this.activeRequests = 0
@@ -447,8 +455,9 @@ export class AcpBridge {
     const vibeHome = join(root, 'vibe_home')
     const workDir = join(root, 'work')
     mkdirSync(workDir, { recursive: true })
+    mkdirSync(this.sessionsDir, { recursive: true })
 
-    const serverName = `magpie_${randomBytes(4).toString('hex')}`
+    const serverName = this.serverName
     const tenantKey = randomBytes(12).toString('hex')
     const secret = this.bridge.mountSession(tenantKey)
     conv.serverName = serverName
@@ -460,6 +469,7 @@ export class AcpBridge {
       model,
       effort,
       serverName,
+      sessionsDir: this.sessionsDir,
       baseUrl: this.options.baseUrl,
       sourceHome: this.options.sourceVibeHome,
     })
