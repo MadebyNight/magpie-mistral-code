@@ -44,6 +44,7 @@ const DEFAULT_MAX_SESSIONS = 4
 const MAX_TOOL_TEXT_BYTES = 256 * 1024
 const PARK_SETTLE_MS = 150
 const AWAIT_TOOL = 'magpie_await_result'
+ const SOFT_REPLAY_NOTE = '<magpie_note>\nThe client rewrote this conversation history (context compaction). The transcript below is the full authoritative history for this session.\n</magpie_note>'
 
 class AcpError extends Error {
   constructor(message, code = 'PROVIDER_ERROR', status = 500) {
@@ -247,6 +248,7 @@ function installExitHook() {
 
 function mapError(error) {
   if (error instanceof AcpError) return error
+  if (error?.code === 'REPLAY_OVERFLOW') return new AcpError(error.message, 'REPLAY_OVERFLOW', 413)
   const rpc = error?.rpc
   const code = Number(rpc?.code)
   const message = String(rpc?.message ?? error?.message ?? error ?? 'Mistral Vibe ACP failed')
@@ -379,9 +381,18 @@ export class AcpBridge {
         conv.fingerprint = fingerprint
       }
 
-      const blocks = plan.rebuild
+      if (plan.softRebuild) {
+        conv.fingerprint = fingerprint
+      }
+
+      const blocks = plan.rebuild || plan.softRebuild
         ? [
-            { type: 'text', text: buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input }) },
+            {
+              type: 'text',
+              text: plan.softRebuild
+                ? `${SOFT_REPLAY_NOTE}\n\n${buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input })}`
+                : buildReplayText({ system: split.system, tools: request.tools, serverName: conv.serverName, history: plan.history, input: plan.input }),
+            },
             ...(spec.supportsImages ? promptImages(plan.input) : []),
           ]
         : toPromptBlocks(plan.input, { supportsImages: spec.supportsImages })
@@ -459,6 +470,9 @@ export class AcpBridge {
       if (rest.length > 0 && rest.some((message) => message?.role === 'user' || message?.role === 'developer')) {
         return { rebuild: false, input: rest.filter((message) => message?.role === 'user' || message?.role === 'developer') }
       }
+    }
+    if (conv.alive && conv.sessionId && conv.fingerprint === fingerprint) {
+      return { softRebuild: true, ...trailingSplit(messages) }
     }
     return { rebuild: true, ...trailingSplit(messages) }
   }
@@ -590,6 +604,7 @@ export class AcpBridge {
       case 'EMPTY_RESPONSE':
       case 'MAX_SESSIONS':
       case 'BAD_REQUEST':
+      case 'REPLAY_OVERFLOW':
         return false
       default:
         return true

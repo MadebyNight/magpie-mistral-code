@@ -223,12 +223,27 @@ export function buildReplayText({ system, tools, serverName, history, input }) {
   const header = `${context}${catalog ? `\n\n${catalog}` : ''}${system ? `\n\n<magpie_system>\n${system}\n</magpie_system>` : ''}`
   const historyText = renderTranscript(history)
   const inputText = renderTranscript(input) || `<user>\n${EMPTY_INPUT}\n</user>`
+  if (historyText && Buffer.byteLength(historyText, 'utf8') > MAX_REPLAY_BYTES) {
+    throw replayOverflowError('history', MAX_REPLAY_BYTES)
+  }
   const combined = [
     header,
-    historyText ? `<magpie_history>\n${truncateUtf8(historyText, MAX_REPLAY_BYTES)}\n</magpie_history>` : '',
+    historyText ? `<magpie_history>\n${historyText}\n</magpie_history>` : '',
     `<magpie_input>\n${inputText}\n</magpie_input>`,
   ].filter(Boolean).join('\n\n')
-  return truncateUtf8(combined, MAX_REPLAY_BYTES + 64 * 1024)
+  if (Buffer.byteLength(combined, 'utf8') > MAX_REPLAY_BYTES + 64 * 1024) {
+    throw replayOverflowError('replay', MAX_REPLAY_BYTES + 64 * 1024)
+  }
+  return combined
+}
+
+// A truncated replay strands the model mid-transcript with no way for the
+// client to know; refuse loudly so the client can compact and retry instead.
+function replayOverflowError(part, budget) {
+  const error = new Error(`The ${part} transcript exceeds the ${budget}-byte replay budget; refusing to send a silently truncated prompt`)
+  error.code = 'REPLAY_OVERFLOW'
+  error.status = 413
+  return error
 }
 
 export function toPromptBlocks(messages, { supportsImages = true, maxBytes = MAX_REPLAY_BYTES } = {}) {

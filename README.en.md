@@ -175,6 +175,13 @@ rate limits) no longer kill the ACP child: an abandoned turn only rolls back the
 local cursor, and a retry resumes on the same warm session instead of
 cold-starting and replaying the whole context.
 
+Since v0.1.4, a context compaction rewrite at high context (90%+) no longer
+cold-starts either: the bridge detects a rewrite whose fingerprint is unchanged
+and only the history digests differ, then replays the rewritten full history
+with an explanatory note into the same warm child — the process and the prefix
+cache both stay hot. Replays above 1 MiB fail loudly with 413 REPLAY_OVERFLOW
+instead of silently truncating the transcript.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -185,6 +192,7 @@ cold-starting and replaying the whole context.
 | 403 on `/billing/budget` | expected without the org-usage permission; the card shows the plan only |
 | 429 | Magpie's own retry semantics apply; the plugin invents no cooldown |
 | 499 / session interruptions | the client canceled the call or hit its own timeout (most cancels arrive in <200ms per the gateway log; the upstream never sees a reason); since v0.1.3 the ACP child stays warm and retries resume on the same session |
+| 413 REPLAY_OVERFLOW | the compacted history exceeds the 1 MiB replay budget; compact further on the client side and retry — the child and cache stay warm |
 | Timeouts | raise `firstOutputMs` / `idleMs` and check the proxy is reachable; a timeout before any byte is `TRANSPORT_TIMEOUT_FIRST_OUTPUT`, a stalled stream `TRANSPORT_TIMEOUT_IDLE` |
 | Proxy ignored | check the `proxy: <source> <url>` log line — only `option` / `environment` / `windows` (plus `system` for a forced probe) count as a hit; a PAC-only system proxy is not parsed and goes direct, so set `proxyUrl` when unsure. On Node, `undici` is still required |
 | Stale quota card | GUI cache; reopen the settings page or restart the Magpie plugin host |

@@ -171,6 +171,11 @@ magpie group set <group> stays=session
 从 v0.1.3 起，客户端取消（499）与上游瞬时错误（429、超时、限流等）不再杀掉 ACP
 子进程：被放弃的回合只回滚本地游标，重试会在同一个温热会话上续跑，不再冷启动并重放全部上下文。
 
+从 v0.1.4 起，客户端在 context 高位（90%+）触发的压缩改写也不会冷启动：桥接器识别
+"fingerprint 未变、仅历史 digest 变化"的改写，把改写后的全量历史带一段说明回放进
+同一个温热子进程，前缀缓存与进程都保持热态；超过 1 MiB 的重放会显式返回 413
+REPLAY_OVERFLOW，不再静默截断把模型留在残缺上下文里。
+
 ## 排错
 
 | 现象 | 处理 |
@@ -181,6 +186,7 @@ magpie group set <group> stays=session
 | `/billing/budget` 403 | 缺少组织用量权限时的预期行为，卡片只显示套餐 |
 | 429 | 走 Magpie 自己的重试语义，插件不发明冷却 |
 | 499 / 会话中断 | 客户端主动取消或其自身超时（网关日志里多数 <200ms 撤回，上游看不到原因）；v0.1.3 起不再杀 ACP 子进程，重试在温热会话上续跑 |
+| 413 REPLAY_OVERFLOW | 客户端压缩后的历史超过 1 MiB 重放预算；在客户端侧进一步精简历史后重试，子进程与缓存保持热态 |
 | 超时 | 调大 `firstOutputMs` / `idleMs`；首字节前超时是 `TRANSPORT_TIMEOUT_FIRST_OUTPUT`，流卡住是 `TRANSPORT_TIMEOUT_IDLE`；也要确认代理可达 |
 | 代理没生效 | 先看日志里的 `proxy: <source> <url>`，只有 `option` / `environment` / `windows` 才算命中；只配了 PAC 的系统代理不解析，会按直连处理，不确定就直接填 `proxyUrl`。Node 下还需要装 `undici` |
 | 面板还是旧额度 | GUI 缓存，重开设置页或重启 Magpie 插件宿主 |
