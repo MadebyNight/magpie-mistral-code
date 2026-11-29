@@ -1,116 +1,79 @@
-// Mistral Vibe Code, as an OpenCode provider plugin (unofficial), served the
-// way the official mistral-vibe CLI serves it:
+// Mistral Vibe, as an honest Magpie provider plugin, with a direct or official
+// ACP engine.
 //
-// - Sign-in is the browser sign-in the CLI does: POST console.mistral.ai's
-//   /api/vibe/sign-in with a PKCE challenge, the page it answers with is
-//   opened, its poll_url is read until the browser has signed in, and
-//   POST /api/vibe/sign-in/{process_id}/exchange (exchange_token +
-//   code_verifier) returns an API key. That key is made for Vibe Code: its
-//   calls on api.mistral.ai bill the plan's monthly Vibe Code budget, not
-//   pay-as-you-go API credits. A key made the same way in the console
-//   (Code > Vibe Code CLI) can be pasted instead.
-// - Requests are plain OpenAI chat completions on https://api.mistral.ai/v1
-//   with the key as a bearer token; the models are /v1/models. No private
-//   protocol (the CLI's ACP layer is its IDE control plane, not its model
-//   channel), so the loader re-signs each request, and puts an earlier
-//   turn's thinking back in the typed part Mistral takes it (see
-//   mistralBody below): Mistral turns an unknown message field away as 422
-//   extra_forbidden.
-// - Usage is the public billing read the CLI does:
-//   GET api.mistral.ai/v1/billing/subscription (plan name, pay-as-you-go) and
-//   GET api.mistral.ai/v1/billing/budget (vibe_budget: usage_percentage,
-//   initial_budget, reset_at); the plan also comes from console's
-//   /api/vibe/whoami.
+// What it does:
+// - Browser sign-in is the CLI's own PKCE flow (console.mistral.ai
+//   /api/vibe/sign-in), or a Vibe key pasted from the console.
+// - The default engine sends plain OpenAI Chat Completions on
+//   api.mistral.ai/v1 with the account key as a bearer token. Headers a
+//   harness adds to identify itself are dropped; no User-Agent is written
+//   unless `options.userAgent` asks for one. An earlier turn's thinking is
+//   moved into Mistral's typed part.
+// - `options.engine: "acp"` runs the official vibe-acp child and bridges
+//   Magpie's tools over MCP, billing the $300 Vibe pool. Magpie still talks
+//   Chat Completions to this plugin; no client fingerprint is invented.
+// - Models come from the Vibe surface catalog; a Vibe key never sees
+//   codestral / ministral / pixtral.
+// - Usage is the public /billing/subscription + /billing/budget read, with
+//   the key's own pool counting and the other shown aside.
 //
-// The provider id is "mistral-vibe", kept apart from the "mistral" preset
-// (api.mistral.ai with the user's own API key).
-import { createHash, randomBytes } from "node:crypto"
+// It does not spoof a client fingerprint, simulate whoami/managed-config
+// handshakes, pool keys, or expose its own /v1 endpoints. Those are Magpie's.
 
-const ID = "mistral-vibe"
+import { createHash, randomBytes } from 'node:crypto'
+import {
+  PROVIDER,
+  DEFAULT_CONSOLE_BASE,
+  STATIC_VIBE_MODELS,
+  baseUrlOf,
+  cloneStaticModels,
+  consoleApiOf,
+  identifyKey,
+  isStreamBody,
+  loadModels,
+  sanitizeHeaders,
+} from './src/core.mjs'
+import { mistralBody } from './src/thinking.mjs'
+import { fetchBilling, usageFromBilling } from './src/billing.mjs'
+import { createTransport } from './src/transport.mjs'
+import { createAcpBridge } from './src/acp/runtime.mjs'
+import { resolveProxy } from './src/proxy.mjs'
 
-// bases are functions so tests can point them at a stand-in with the
-// MISTRAL_VIBE_API_BASE / MISTRAL_VIBE_CONSOLE_API environment variables
-const apiBase = () => (process.env.MISTRAL_VIBE_API_BASE || "https://api.mistral.ai/v1").replace(/\/+$/, "")
-const consoleApi = () => (process.env.MISTRAL_VIBE_CONSOLE_API || "https://console.mistral.ai/api").replace(/\/+$/, "")
-
-const POLL_EVERY_MS = 3000
+const POLL_EVERY_MS = 3_000
 const RATE_LIMIT_MAX_WAIT_MS = 30_000
 const POLL_429_MAX_ATTEMPTS = 6
 const EXCHANGE_MAX_ATTEMPTS = 6
-const SIGN_IN_TTL_MS = 10 * 60 * 1000
-const DEFAULT_LIMIT = { context: 262_144, output: 65_536 }
-const DEFAULT_UA = "mistral-client-python/Mistral-Vibe/3.1.3"
+const SIGN_IN_TTL_MS = 10 * 60 * 1_000
+const KEY_TYPE_TTL_MS = 10 * 60 * 1_000
+const WORKSPACE_NOT_ELIGIBLE_CODE = 9004
 
-const userAgent = () => process.env.MISTRAL_VIBE_UA || DEFAULT_UA
-const pollEveryMs = () => {
-  const n = Number(process.env.MISTRAL_VIBE_POLL_MS)
-  return Number.isFinite(n) && n > 0 ? n : POLL_EVERY_MS
-}
-const jsonHeaders = (extra) => ({ accept: "application/json", "user-agent": userAgent(), ...extra })
-const signInFetch = (url, init = {}) =>
-  fetch(url, {
-    ...init,
-    headers: jsonHeaders({ connection: "close", ...init.headers }),
-    keepalive: false,
-  })
-const loggerOf = (client) => (level, message) => {
-  try {
-    return Promise.resolve(client?.app?.log?.({ body: { service: ID, level, message } })).catch(() => {})
-  } catch {}
-}
-
-// Prices from https://docs.mistral.ai/inference/pricing (USD per 1M tokens,
-// standard tier, checked 2026-11-06), for the current LLM models only. The
-// keys are the ids the docs and /v1/models agree on, plus Large 4's billing
-// name; an alias is priced through its own billing_model_name, so it follows
-// the model behind it rather than a price kept for the alias. Older
-// generations and the speech, OCR and embedding models keep models.dev's
-// price when it has one.
-const DOCS_PRICES = {
-  "mistral-large-4": { input: 0.7, output: 2.1, cache_read: 0.07 },
-  "mistral-large-4-0": { input: 0.7, output: 2.1, cache_read: 0.07 },
-  "mistral-large-4-0-a": { input: 0.7, output: 2.1, cache_read: 0.07 },
-  "mistral-small-2603": { input: 0.15, output: 0.6, cache_read: 0.015 },
-  "ministral-14b-2512": { input: 0.2, output: 0.2, cache_read: 0.02 },
-  "ministral-8b-2512": { input: 0.15, output: 0.15, cache_read: 0.015 },
-  "ministral-3b-2512": { input: 0.1, output: 0.1, cache_read: 0.01 },
-  "codestral-2508": { input: 0.3, output: 0.9, cache_read: 0.03 },
-  "zai-glm-5-3": { input: 1.4, output: 4.4, cache_read: 0.14 },
-  "zai-glm-5-3-flash": { input: 0.15, output: 0.5, cache_read: 0.03 },
-  "deepseek-v4-1-flash-1017": { input: 0.3, output: 1.2, cache_read: 0.007 },
-  // mistral-large-latest is deliberately absent: the vendor still bills it as
-  // mistral-large-2512 (Large 3), so models.dev's price for it is the right one.
-}
+const keyOf = (auth) => auth?.key || auth?.access || ''
 
 const sleep = (ms, signal) =>
   new Promise((resolve, reject) => {
-    const t = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort)
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
       resolve()
     }, ms)
     const onAbort = () => {
-      clearTimeout(t)
-      reject(signal.reason ?? new DOMException("Aborted", "AbortError"))
+      clearTimeout(timer)
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
     }
     if (signal?.aborted) onAbort()
-    else signal?.addEventListener("abort", onAbort, { once: true })
+    else signal?.addEventListener('abort', onAbort, { once: true })
   })
-
-const keyOf = (auth) => (auth?.type === "api" || auth?.key ? auth.key : auth?.access) || ""
 
 // ---- the browser sign-in (vibe's setup/auth/http_browser_sign_in_gateway) ----
 
-const newVerifier = () => randomBytes(48).toString("base64url")
-const challengeOf = (verifier) => createHash("sha256").update(verifier).digest("base64url")
+const newVerifier = () => randomBytes(48).toString('base64url')
+const challengeOf = (verifier) => createHash('sha256').update(verifier).digest('base64url')
 
-const WORKSPACE_NOT_ELIGIBLE_CODE = 9004
-
-function rateLimitWaitMs(res, previousMs = 0, baseMs = pollEveryMs()) {
-  const raw = res?.headers?.get?.("retry-after")?.trim()
+function rateLimitWaitMs(response, previousMs = 0, baseMs = POLL_EVERY_MS) {
+  const raw = response?.headers?.get?.('retry-after')?.trim()
   if (raw) {
-    const sec = Number(raw)
-    if (Number.isFinite(sec)) {
-      if (sec > 0) return Math.min(Math.ceil(sec * 1000), RATE_LIMIT_MAX_WAIT_MS)
+    const seconds = Number(raw)
+    if (Number.isFinite(seconds)) {
+      if (seconds > 0) return Math.min(Math.ceil(seconds * 1_000), RATE_LIMIT_MAX_WAIT_MS)
     } else {
       const at = Date.parse(raw)
       if (Number.isFinite(at)) {
@@ -122,539 +85,583 @@ function rateLimitWaitMs(res, previousMs = 0, baseMs = pollEveryMs()) {
   return Math.min(Math.max(previousMs * 2, baseMs * 2), RATE_LIMIT_MAX_WAIT_MS)
 }
 
-async function readErrorInfo(res) {
+async function readErrorInfo(response) {
   try {
-    const text = await res.text()
-    if (!text) return { errorCode: undefined, detail: "" }
+    const text = await response.text()
+    if (!text) return { errorCode: undefined, detail: '' }
     try {
-      const j = JSON.parse(text)
-      let detail = ""
-      for (const k of ["detail", "message", "error"]) {
-        if (typeof j?.[k] === "string" && j[k].trim()) {
-          detail = j[k].trim().slice(0, 200)
+      const body = JSON.parse(text)
+      let detail = ''
+      for (const field of ['detail', 'message', 'error']) {
+        if (typeof body?.[field] === 'string' && body[field].trim()) {
+          detail = body[field].trim().slice(0, 200)
           break
         }
       }
-      return { errorCode: j?.error_code, detail }
-    } catch {}
-    return { errorCode: undefined, detail: text.trim().slice(0, 200) }
+      return { errorCode: body?.error_code, detail }
+    } catch {
+      return { errorCode: undefined, detail: text.trim().slice(0, 200) }
+    }
   } catch {
-    return { errorCode: undefined, detail: "" }
+    return { errorCode: undefined, detail: '' }
   }
 }
 
-async function startSignIn(signal) {
-  const code_verifier = newVerifier()
-  const res = await signInFetch(`${consoleApi()}/vibe/sign-in`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ code_challenge: challengeOf(code_verifier), code_challenge_method: "S256" }),
+function signInHeaders(ctx, extra = {}) {
+  const headers = { accept: 'application/json', ...extra }
+  if (ctx.userAgent) headers['user-agent'] = ctx.userAgent
+  return headers
+}
+
+async function startSignIn(ctx, signal) {
+  const codeVerifier = newVerifier()
+  const response = await ctx.fetch(`${ctx.consoleApi}/vibe/sign-in`, {
+    method: 'POST',
+    headers: signInHeaders(ctx, { 'content-type': 'application/json' }),
+    body: JSON.stringify({
+      code_challenge: challengeOf(codeVerifier),
+      code_challenge_method: 'S256',
+    }),
     signal,
   })
-  if (!res.ok) {
-    const { detail } = await readErrorInfo(res)
-    const suffix = res.status === 429 ? " (rate-limited; switch proxy node or wait before trying again)" : ""
-    throw new Error(`Mistral sign-in could not start (${res.status}${detail ? `: ${detail}` : ""})${suffix}`)
+  if (!response.ok) {
+    const { detail } = await readErrorInfo(response)
+    const suffix = response.status === 429 ? ' (rate-limited; switch proxy node or wait before trying again)' : ''
+    throw new Error(`Mistral sign-in could not start (${response.status}${detail ? `: ${detail}` : ''})${suffix}`)
   }
-  const d = await res.json()
-  if (!d?.process_id || !d?.sign_in_url || !d?.poll_url) throw new Error("Mistral sign-in answered an unexpected payload")
-  return { process_id: d.process_id, sign_in_url: d.sign_in_url, poll_url: d.poll_url, expires_at: d.expires_at, code_verifier }
+  const data = await response.json()
+  if (!data?.process_id || !data?.sign_in_url || !data?.poll_url) {
+    throw new Error('Mistral sign-in answered an unexpected payload')
+  }
+  return {
+    process_id: data.process_id,
+    sign_in_url: data.sign_in_url,
+    poll_url: data.poll_url,
+    expires_at: data.expires_at,
+    code_verifier: codeVerifier,
+  }
 }
 
-async function pollSignIn(pollUrl, signal) {
-  const res = await signInFetch(pollUrl, { signal })
-  if (res.status === 410) {
-    await res.body?.cancel?.().catch(() => {})
-    return { status: "expired" }
+async function pollSignIn(ctx, pollUrl, signal) {
+  const response = await ctx.fetch(pollUrl, { headers: signInHeaders(ctx), signal })
+  if (response.status === 410) {
+    await response.body?.cancel?.().catch(() => {})
+    return { status: 'expired' }
   }
-  if (res.status === 429) {
-    const { detail } = await readErrorInfo(res)
-    const cfRay = res.headers?.get?.("cf-ray") || ""
-    return { status: "rate_limited", response: res, detail, cfRay }
+  if (response.status === 429) {
+    const { detail } = await readErrorInfo(response)
+    const cfRay = response.headers?.get?.('cf-ray') || ''
+    return { status: 'rate_limited', response, detail, cfRay }
   }
-  if (!res.ok) {
-    const { detail } = await readErrorInfo(res)
-    const err = new Error(`Mistral sign-in poll answered ${res.status}${detail ? `: ${detail}` : ""}`)
-    err.status = res.status
-    throw err
+  if (!response.ok) {
+    const { detail } = await readErrorInfo(response)
+    const error = new Error(`Mistral sign-in poll answered ${response.status}${detail ? `: ${detail}` : ''}`)
+    error.status = response.status
+    throw error
   }
-  return await res.json()
+  return await response.json()
 }
 
-async function exchangeSignIn(processId, exchangeToken, codeVerifier, signal, deadline = Date.now() + 2 * 60 * 1000, log) {
-  const url = `${consoleApi()}/vibe/sign-in/${encodeURIComponent(processId)}/exchange`
+async function exchangeSignIn(ctx, processId, exchangeToken, codeVerifier, signal, deadline, log) {
+  const url = `${ctx.consoleApi}/vibe/sign-in/${encodeURIComponent(processId)}/exchange`
   const payload = JSON.stringify({ exchange_token: exchangeToken, code_verifier: codeVerifier })
   let wait = 0
   let lastStatus = 0
-  let lastDetail = ""
+  let lastDetail = ''
 
-  for (let attempt = 1; attempt <= EXCHANGE_MAX_ATTEMPTS; attempt++) {
-    let res
+  for (let attempt = 1; attempt <= EXCHANGE_MAX_ATTEMPTS; attempt += 1) {
+    let response
     try {
-      res = await signInFetch(url, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
+      response = await ctx.fetch(url, {
+        method: 'POST',
+        headers: signInHeaders(ctx, { 'content-type': 'application/json' }),
         body: payload,
         signal,
       })
-    } catch (e) {
-      if (signal?.aborted || attempt >= EXCHANGE_MAX_ATTEMPTS) throw e
-      wait = Math.min(Math.max(wait * 2, pollEveryMs()), RATE_LIMIT_MAX_WAIT_MS)
+    } catch (error) {
+      if (signal?.aborted || attempt >= EXCHANGE_MAX_ATTEMPTS) throw error
+      wait = Math.min(Math.max(wait * 2, ctx.pollEveryMs), RATE_LIMIT_MAX_WAIT_MS)
       const remaining = deadline - Date.now()
-      if (remaining <= 0) throw e
-      const sleepMs = Math.min(wait, remaining)
-      log?.("warn", `sign-in exchange network error (${attempt}/${EXCHANGE_MAX_ATTEMPTS}) wait=${sleepMs}ms: ${e?.message ?? e}`)
-      await sleep(sleepMs, signal)
+      if (remaining <= 0) throw error
+      const waitMs = Math.min(wait, remaining)
+      log?.('warn', `sign-in exchange network error (${attempt}/${EXCHANGE_MAX_ATTEMPTS}) wait=${waitMs}ms: ${error?.message ?? error}`)
+      await sleep(waitMs, signal)
       continue
     }
 
-    if (res.ok) {
-      const d = await res.json()
-      if (!d?.api_key) throw new Error("Mistral sign-in exchange returned no API key")
-      return d.api_key
+    if (response.ok) {
+      const data = await response.json()
+      if (!data?.api_key) throw new Error('Mistral sign-in exchange returned no API key')
+      return data.api_key
     }
 
-    const { errorCode, detail } = await readErrorInfo(res)
-    lastStatus = res.status
+    const { errorCode, detail } = await readErrorInfo(response)
+    lastStatus = response.status
     lastDetail = detail
-    if (res.status === 403 && errorCode === WORKSPACE_NOT_ELIGIBLE_CODE) {
-      throw new Error("Current Mistral workspace is not eligible for Mistral Vibe; sign in again and select another workspace")
+    if (response.status === 403 && errorCode === WORKSPACE_NOT_ELIGIBLE_CODE) {
+      throw new Error('Current Mistral workspace is not eligible for Mistral Vibe; sign in again and select another workspace')
     }
 
-    const retryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504
+    const retryable = response.status === 429 || response.status === 502 || response.status === 503 || response.status === 504
     if (!retryable || attempt >= EXCHANGE_MAX_ATTEMPTS) {
-      throw new Error(`Mistral sign-in exchange failed (${res.status}${detail ? `: ${detail}` : ""})`)
+      throw new Error(`Mistral sign-in exchange failed (${response.status}${detail ? `: ${detail}` : ''})`)
     }
 
-    wait = res.status === 429 ? rateLimitWaitMs(res, wait, pollEveryMs()) : Math.min(Math.max(wait * 2, pollEveryMs()), RATE_LIMIT_MAX_WAIT_MS)
+    wait = response.status === 429
+      ? rateLimitWaitMs(response, wait, ctx.pollEveryMs)
+      : Math.min(Math.max(wait * 2, ctx.pollEveryMs), RATE_LIMIT_MAX_WAIT_MS)
     const remaining = deadline - Date.now()
     if (remaining <= 0) {
-      throw new Error(`Mistral sign-in exchange failed (${lastStatus}${lastDetail ? `: ${lastDetail}` : ""})`)
+      throw new Error(`Mistral sign-in exchange failed (${lastStatus}${lastDetail ? `: ${lastDetail}` : ''})`)
     }
-    const sleepMs = Math.min(wait, remaining)
-    const cfRay = res.headers?.get?.("cf-ray") || ""
-    log?.("warn", `sign-in exchange ${res.status} (${attempt}/${EXCHANGE_MAX_ATTEMPTS}) wait=${sleepMs}ms${cfRay ? ` cf-ray=${cfRay}` : ""}${detail ? ` detail=${detail}` : ""}`)
-    await sleep(sleepMs, signal)
+    const waitMs = Math.min(wait, remaining)
+    const cfRay = response.headers?.get?.('cf-ray') || ''
+    log?.('warn', `sign-in exchange ${response.status} (${attempt}/${EXCHANGE_MAX_ATTEMPTS}) wait=${waitMs}ms${cfRay ? ` cf-ray=${cfRay}` : ''}${detail ? ` detail=${detail}` : ''}`)
+    await sleep(waitMs, signal)
   }
 
-  throw new Error(`Mistral sign-in exchange failed (${lastStatus || "unknown"}${lastDetail ? `: ${lastDetail}` : ""})`)
+  throw new Error(`Mistral sign-in exchange failed (${lastStatus || 'unknown'}${lastDetail ? `: ${lastDetail}` : ''})`)
 }
 
-// whoami names the plan behind a key (console.mistral.ai/api/vibe/whoami)
-async function whoami(key) {
-  const res = await signInFetch(`${consoleApi()}/vibe/whoami`, {
-    headers: { Authorization: `Bearer ${key}` },
-    signal: AbortSignal.timeout(8000),
+async function whoamiOf(ctx, key) {
+  const response = await ctx.fetch(`${ctx.consoleApi}/vibe/whoami`, {
+    headers: signInHeaders(ctx, { authorization: `Bearer ${key}` }),
+    signal: AbortSignal.timeout(8_000),
   })
-  if (!res.ok) return null
-  return await res.json().catch(() => null)
-}
-
-// ---- models: /v1/models, limits filled from models.dev when it knows them ----
-
-let devModels = null
-async function modelsDev() {
-  if (devModels) return devModels
-  try {
-    const res = await fetch("https://models.dev/api.json", { signal: AbortSignal.timeout(5000) })
-    const j = await res.json()
-    devModels = j?.mistral?.models ?? {}
-  } catch {
-    devModels = {}
+  if (!response.ok) {
+    await response.body?.cancel?.().catch?.(() => {})
+    return null
   }
-  return devModels
+  return await response.json().catch(() => null)
 }
 
-// priceOf is a model's list price as OpenCode and magpie take it: USD per
-// 1M tokens, with the cache read and write beside input and output. docs
-// first, then models.dev, and undefined when nothing prices it rather than
-// a made-up zero.
-function priceOf(m, dev) {
-  const caps = m?.capabilities ?? {}
-  const billing = typeof m?.billing_model_name === "string" ? m.billing_model_name : ""
-  const aliases = Array.isArray(m?.aliases) ? m.aliases : []
-  const names = [billing, ...aliases, m?.id].filter((id) => typeof id === "string" && id)
-  const stated = names.map((id) => DOCS_PRICES[id]).find(Boolean)
-  // a speech or non-chat model's models.dev price may be per minute, page or
-  // character rather than per token, so only chat models without audio take it
-  const audio =
-    caps.audio === true || caps.audio_transcription === true || caps.audio_transcription_realtime === true || caps.audio_speech === true
-  const chat = caps.completion_chat ?? true
-  const p = stated ?? (chat && !audio ? names.map((id) => dev?.[id]?.cost).find(Boolean) : undefined)
-  if (!p || typeof p !== "object") return undefined
-  const n = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : 0)
-  const cache = p.cache && typeof p.cache === "object" ? p.cache : {}
-  return {
-    input: n(p.input),
-    output: n(p.output),
-    cache: { read: n(p.cache_read ?? cache.read), write: n(p.cache_write ?? cache.write) },
-  }
-}
+// ---- one request, signed and normalized ----
 
-async function listModels(key) {
-  const res = await fetch(`${apiBase()}/models`, {
-    headers: jsonHeaders({ Authorization: `Bearer ${key}` }),
-    signal: AbortSignal.timeout(15_000),
-  })
-  if (!res.ok) return null
-  const j = await res.json().catch(() => null)
-  const dev = await modelsDev()
-  const out = {}
-  for (const m of j?.data ?? []) {
-    if (!m?.id || typeof m.id !== "string") continue
-    const billing = typeof m.billing_model_name === "string" ? m.billing_model_name : ""
-    const aliases = Array.isArray(m.aliases) ? m.aliases : []
-    const d = [billing, ...aliases, m.id].map((id) => dev[id]).find(Boolean) ?? {}
-    const caps = m.capabilities ?? {}
-    const image = caps.vision ?? d.attachment ?? false
-    const reasoning = caps.reasoning ?? d.reasoning ?? false
-    const toolcall = caps.function_calling ?? d.tool_call ?? true
-    const chat = caps.completion_chat ?? true
-    const context =
-      Number(m.max_context_length) > 0 ? Number(m.max_context_length) : d.limit?.context ?? DEFAULT_LIMIT.context
-    const inputs = {
-      text: caps.ocr !== true,
-      image: image === true,
-      audio: caps.audio === true || caps.audio_transcription === true || caps.audio_transcription_realtime === true,
-      video: false,
-      pdf: Array.isArray(d.modalities?.input) && d.modalities.input.includes("pdf"),
+function createPluginFetch({ key, options, transport }) {
+  return async function pluginFetch(input, init = {}) {
+    const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
+    const url = request ? request.url : String(input)
+    const method = init.method ?? request?.method ?? 'GET'
+
+    let body = init.body
+    if (body === undefined && request && method !== 'GET' && method !== 'HEAD') {
+      body = await request.clone().arrayBuffer()
     }
-    const outputs = { text: chat === true, image: false, audio: caps.audio_speech === true, video: false, pdf: false }
-    const modalities = (kinds) => Object.keys(kinds).filter((k) => kinds[k])
-    const model = {
-      name: d.name ?? m.id,
-      limit: {
-        context,
-        output: d.limit?.output ?? DEFAULT_LIMIT.output,
-      },
-      tool_call: toolcall,
-      attachment: image,
-      reasoning,
-      temperature: chat,
-      // OpenCode 1.x's model shape, so magpie and 2.x see what the model
-      // takes and gives (and leave a TTS or an embedding out of chat lists)
-      modalities: { input: modalities(inputs), output: modalities(outputs) },
-      capabilities: {
-        temperature: chat,
-        reasoning,
-        attachment: image,
-        toolcall,
-        input: inputs,
-        output: outputs,
-        interleaved: false,
-      },
+    const normalized = mistralBody(body)
+    const headers = sanitizeHeaders(init.headers ?? request?.headers, {
+      key,
+      stream: isStreamBody(normalized),
+      userAgent: options.userAgent,
+    })
+
+    const sendInit = { ...init, method, headers }
+    if (normalized === undefined) delete sendInit.body
+    else sendInit.body = normalized
+    if (request) {
+      sendInit.signal ??= request.signal
+      sendInit.redirect ??= request.redirect
     }
-    const cost = priceOf(m, dev)
-    if (cost) model.cost = cost
-    out[m.id] = model
-  }
-  return out
-}
-
-// ---- usage: the billing reads (vibe's app_server/_billing.py) ----
-
-async function readUsage(key) {
-  const headers = jsonHeaders({ Authorization: `Bearer ${key}` })
-  const ask = async (url) => {
-    const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) })
-    if (!res.ok) return null
-    return await res.json().catch(() => null)
-  }
-  const [subscription, budget, who] = await Promise.all([
-    ask(`${apiBase()}/billing/subscription`),
-    ask(`${apiBase()}/billing/budget`),
-    whoami(key),
-  ])
-  const plan = subscription?.plan_name || who?.plan_name || undefined
-  const vb = budget?.vibe_budget
-  const ab = budget?.api_budget
-  const usd = (x) => Math.round(x * 1e6) / 1e6
-  const windows = []
-  const windowOf = (name, w, aside) => {
-    if (!w || typeof w.usage_percentage !== "number") return null
-    const initial = typeof w.initial_budget === "number" ? w.initial_budget : 0
-    const resetsAt = w.reset_at ? Date.parse(w.reset_at) : NaN
-    const span = Number.isFinite(resetsAt) ? Math.max(3600, Math.floor((resetsAt - Date.now()) / 1000)) : 30 * 86400
-    const usedUsd = usd(initial * w.usage_percentage / 100)
-    const out = {
-      name,
-      used: w.usage_percentage,
-      amount: usedUsd,
-      limit: initial,
-      unit: "USD",
-      resetsAt: Number.isFinite(resetsAt) ? resetsAt : undefined,
-      span,
+    if (
+      sendInit.body &&
+      typeof sendInit.body === 'object' &&
+      typeof sendInit.body.getReader === 'function' &&
+      sendInit.duplex === undefined
+    ) {
+      sendInit.duplex = 'half'
     }
-    if (aside) out.aside = true
-    return out
+    return transport.fetch(url, sendInit)
   }
-  const vbm = windowOf("Monthly Vibe Code", vb, false)
-  if (vbm) windows.push(vbm)
-  const abm = windowOf("Platform API credits", ab, true)
-  if (abm) windows.push(abm)
-  return { plan, windows, payg: subscription?.vibe_payg_enabled ?? vb?.payg_enabled ?? undefined }
 }
 
-// ---- an earlier turn's thinking, in the shape Mistral takes it ----
-
-// api.mistral.ai reads each chat message strictly: a field it doesn't know
-// turns the whole request away as 422 "Extra inputs are not permitted"
-// (extra_forbidden, loc ["body","messages",2,"assistant",
-// "reasoning_content"]). An earlier assistant turn's thinking comes back
-// from most clients in one of these fields — reasoning_content (OpenCode,
-// pi, Claude Code through a gateway), reasoning (OpenRouter's) and
-// reasoning_details (OpenRouter's structured one) — so a conversation with
-// a thinking turn in it never gets through. Mistral returns a thinking turn
-// as a typed content part and takes it back that way, so the thinking goes
-// there, ahead of the turn's own text, as magpie's own Mistral handling
-// gives it (#494).
-const THINKING_FIELDS = ["reasoning_content", "reasoning", "reasoning_details"]
-
-// thinkingText is the thinking a message carries in THINKING_FIELDS.
-function thinkingText(m) {
-  for (const f of THINKING_FIELDS.slice(0, 2)) {
-    const v = m[f]
-    if (typeof v === "string" && v !== "") return v
+function createAcpFetch({ bridge, fallback }) {
+  return async function acpFetch(input, init = {}) {
+    const request = typeof Request !== 'undefined' && input instanceof Request ? input : null
+    const url = request ? request.url : String(input)
+    const method = init.method ?? request?.method ?? 'POST'
+    let body = init.body
+    if (body === undefined && request && method !== 'GET' && method !== 'HEAD') {
+      body = await request.clone().arrayBuffer()
+    }
+    if (!/\/chat\/completions(?:\?|$)/i.test(url)) {
+      return fallback(url, {
+        ...init,
+        method,
+        body,
+        headers: init.headers ?? request?.headers,
+        signal: init.signal ?? request?.signal,
+      })
+    }
+    try {
+      return await bridge.fetch(url, {
+        ...init,
+        method,
+        body,
+        headers: init.headers ?? request?.headers,
+        signal: init.signal ?? request?.signal,
+      })
+    } catch (error) {
+      const status = Number(error?.status) >= 400 ? Number(error.status) : 500
+      return new Response(JSON.stringify({
+        error: {
+          message: error?.message ?? String(error),
+          type: error?.code ?? 'provider_error',
+          code: error?.code ?? 'provider_error',
+        },
+      }), {
+        status,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      })
+    }
   }
-  const details = m.reasoning_details
-  if (!Array.isArray(details)) return ""
-  let out = ""
-  for (const d of details) {
-    if (!d || typeof d !== "object") continue
-    if (typeof d.text === "string" && d.text !== "") out += d.text
-    else if (typeof d.summary === "string") out += d.summary
-  }
-  return out
-}
-
-// asMistralMessage puts one message's thinking where Mistral takes it and
-// says whether it changed anything. A message with no thinking of its own
-// keeps its bytes. A prefill (prefix) keeps its content as it is: its text
-// is what goes on, so the thinking is only dropped there.
-function asMistralMessage(m) {
-  if (!THINKING_FIELDS.some((f) => f in m)) return false
-  const think = thinkingText(m)
-  for (const f of THINKING_FIELDS) delete m[f]
-  if (think === "" || m.role !== "assistant" || m.prefix === true) return true
-  const part = { type: "thinking", thinking: [{ type: "text", text: think }] }
-  const c = m.content
-  if (typeof c === "string") m.content = c === "" ? [part] : [part, { type: "text", text: c }]
-  else if (Array.isArray(c)) m.content = [part, ...c]
-  else m.content = [part]
-  return true
-}
-
-// mistralBody is a chat request's body with every message's thinking in the
-// shape Mistral takes, and without the fields it turns away. A body with no
-// such field comes back as it was, byte for byte, and so does one that isn't
-// a chat request's JSON.
-function mistralBody(body) {
-  if (typeof body !== "string" || !body.includes("reasoning")) return body
-  let q
-  try {
-    q = JSON.parse(body)
-  } catch {
-    return body
-  }
-  if (!q || typeof q !== "object" || !Array.isArray(q.messages)) return body
-  let changed = false
-  for (const m of q.messages) if (m && typeof m === "object" && asMistralMessage(m)) changed = true
-  return changed ? JSON.stringify(q) : body
 }
 
 // ---- the plugin ----
 
-export const MistralVibeAuthPlugin = async ({ client } = {}) => {
-  const log = loggerOf(client)
-  return {
-  config: async (cfg) => {
-    cfg.provider ??= {}
-    cfg.provider[ID] ??= {
-      name: "Mistral Vibe Code",
-      npm: "@ai-sdk/openai-compatible",
-      api: apiBase(),
-      models: {},
+export async function server(input = {}, options = {}) {
+  const baseUrl = baseUrlOf(options)
+  const consoleBase = options.consoleBase ?? DEFAULT_CONSOLE_BASE
+  const engine = options.engine === 'acp' ? 'acp' : 'direct'
+  // Two entries of this plugin can be loaded side by side (one ACP, one
+  // direct) as long as each names its own provider id. The id is what the
+  // host keys authentication, config and the provider registry by.
+  const providerId = String(options.providerId ?? '').trim() || PROVIDER
+  const log = (level, message) => {
+    try {
+      Promise.resolve(input?.client?.app?.log?.({ body: { service: providerId, level, message } })).catch(() => {})
+    } catch {}
+    try {
+      options.log?.(level, message)
+    } catch {}
+  }
+
+  // One resolution for the whole plugin: the control plane, the API sockets and
+  // the vibe-acp child all leave through the same proxy. Unset means the
+  // environment first, then the Windows system settings, then direct.
+  const resolvedProxy = resolveProxy(options.proxyUrl, {
+    probe: options.proxyProbe,
+    // A user-typed exception list has to reach both the sockets and the child.
+    noProxy: options.noProxy,
+    logger: log,
+  })
+  log(
+    'info',
+    `proxy: ${resolvedProxy.source}${resolvedProxy.proxy ? ` ${resolvedProxy.proxy}` : ''}`,
+  )
+
+  const transport = createTransport({
+    // Hand over the answer, not the question: re-resolving here would let an
+    // explicit "none" be overridden by the environment or the system settings.
+    resolvedProxy,
+    firstOutputMs: options.firstOutputMs,
+    idleMs: options.idleMs,
+    keepAliveInitialDelayMs: options.keepAliveInitialDelayMs,
+    maxRetriesBeforeFirstByte: options.maxRetriesBeforeFirstByte,
+    fetchImpl: typeof options.fetch === 'function' ? options.fetch : undefined,
+    undiciLoader: options.undiciLoader,
+    logger: log,
+  })
+
+  // Everything, control plane included, goes through the same transport, so
+  // a configured proxy and the keepalive agent cover whoami, billing and the
+  // sign-in flow too. A test-supplied fetch is the transport's impl.
+  const httpFetch = (url, init) => transport.fetch(url, init)
+
+  const signInCtx = {
+    fetch: httpFetch,
+    consoleApi: consoleApiOf({ consoleBase }),
+    userAgent: options.userAgent,
+    pollEveryMs:
+      Number.isFinite(Number(options.pollEveryMs)) && Number(options.pollEveryMs) > 0
+        ? Number(options.pollEveryMs)
+        : POLL_EVERY_MS,
+  }
+
+  const keyTypes = new Map()
+  const keyInfoOf = async (key) => {
+    const now = Date.now()
+    const hit = keyTypes.get(key)
+    if (hit && hit.until > now) return hit.value
+    const value = await identifyKey(key, {
+      consoleBase,
+      fetch: httpFetch,
+      userAgent: options.userAgent,
+      timeoutMs: options.whoamiTimeoutMs,
+    })
+    const retryTtl = Number.isFinite(Number(options.whoamiRetryMs)) && Number(options.whoamiRetryMs) >= 0
+      ? Number(options.whoamiRetryMs)
+      : 15_000
+    const ttl = value.status ? KEY_TYPE_TTL_MS : retryTtl
+    keyTypes.set(key, { value, until: now + ttl })
+    if (keyTypes.size > 32) keyTypes.delete(keyTypes.keys().next().value)
+    return value
+  }
+
+  const modelOptions = () => ({
+    baseUrl,
+    fetch: httpFetch,
+    userAgent: options.userAgent,
+    includeApiSurface: options.includeApiSurface,
+    modelsTimeoutMs: options.modelsTimeoutMs,
+  })
+
+  const acpBridges = new Map()
+  const maxBridges = Number(options.maxBridges) > 0 ? Number(options.maxBridges) : 4
+  const isBridgeBusy = (bridge) =>
+    bridge.stats.activeRequests > 0
+    || [...bridge.conversations.values()].some((conv) =>
+      conv.turn?.pendingCalls.size > 0
+      || (conv.turn && !conv.turn.settled && !conv.turn.finished))
+  const acpFor = (key) => {
+    const existing = acpBridges.get(key)
+    if (existing) {
+      acpBridges.delete(key)
+      acpBridges.set(key, existing)
+      return existing
     }
-  },
-  auth: {
-    provider: ID,
-    usage: async (getAuth) => {
-      const key = keyOf(await getAuth())
-      if (!key) return { error: "Not signed in", windows: [] }
-      try {
-        const u = await readUsage(key)
-        return { plan: u.plan, windows: u.windows }
-      } catch (e) {
-        return { error: `Mistral billing read failed: ${e?.message ?? e}`, windows: [] }
+    if (acpBridges.size >= maxBridges) {
+      for (const [candidateKey, candidate] of acpBridges) {
+        if (isBridgeBusy(candidate)) continue
+        candidate.dispose?.().catch?.(() => {})
+        acpBridges.delete(candidateKey)
+        if (acpBridges.size < maxBridges) break
       }
-    },
-    loader: async (getAuth) => {
-      const auth = await getAuth()
-      const key = keyOf(auth)
-      if (!key) return {}
-      return {
-        baseURL: apiBase(),
-        apiKey: "mistral-vibe", // the engine's placeholder; the fetch below signs
-        async fetch(input, init = {}) {
-          const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined))
-          headers.set("Authorization", `Bearer ${key}`)
-          // 与官方 CLI 一致的客户端标识（mistral-vibe vibe/utils/http.py: get_user_agent）
-          if (!headers.has("user-agent")) headers.set("user-agent", userAgent())
-          const body = mistralBody(init.body)
-          if (body !== init.body) {
-            // the length the engine counted is not the one sent
-            headers.delete("content-length")
-            return fetch(input, { ...init, headers, body })
-          }
-          return fetch(input, { ...init, headers })
-        },
-      }
-    },
-    methods: [
-      {
-        type: "oauth",
-        label: "Sign in with Mistral (browser)",
-        authorize: async (_inputs, { signal } = {}) => {
-          let p
-          try {
-            p = await startSignIn(signal)
-          } catch (e) {
-            log("error", e?.message ?? String(e))
-            throw e
-          }
-          log("info", `sign-in started process=${p.process_id}`)
-          return {
-            url: p.sign_in_url,
-            instructions: "Sign in to your Mistral account on the page that opens. The sign-in finishes here by itself.",
-            method: "auto",
-            callback: async (_code, { signal: cbSignal } = {}) => {
-              const s = cbSignal ?? (signal?.aborted ? undefined : signal)
-              const deadline = Date.parse(p.expires_at) || Date.now() + SIGN_IN_TTL_MS
-              let rateWait = 0
-              let rate429Count = 0
-              let pollFailures = 0
-              let loggedPending = false
+    }
+    const bridge = createAcpBridge({
+      apiKey: key,
+      options: {
+        ...options,
+        proxyUrl: resolvedProxy.proxy ?? 'none',
+        noProxy: resolvedProxy.bypass.join(','),
+      },
+      log,
+    })
+    acpBridges.set(key, bridge)
+    return bridge
+  }
 
-              for (;;) {
-                if (Date.now() > deadline) {
-                  log("warn", `sign-in timed out process=${p.process_id}`)
-                  return { type: "failed", error: "The sign-in timed out; start it again" }
-                }
-                let r
-                try {
-                  r = await pollSignIn(p.poll_url, s)
-                } catch (e) {
-                  if (s?.aborted) throw e
-                  pollFailures++
-                  log("warn", `sign-in poll error (${pollFailures}) status=${e?.status ?? "net"}: ${e?.message ?? e}`)
-                  if (Date.now() > deadline) return { type: "failed", error: `Sign-in poll failed: ${e?.message ?? e}` }
-                  if (e?.status >= 400 && e?.status < 500 && e?.status !== 408 && pollFailures >= 3) {
-                    return { type: "failed", error: `Sign-in poll failed: ${e?.message ?? e}` }
+  return {
+    async config(cfg) {
+      cfg.provider ??= {}
+      const was = cfg.provider[providerId] ?? {}
+      cfg.provider[providerId] = {
+        ...was,
+        name:
+          options.providerName
+          || (engine === 'acp'
+            ? (providerId === PROVIDER ? 'Mistral Vibe (ACP · $300)' : `Mistral Vibe (ACP · ${providerId})`)
+            : providerId === PROVIDER
+              ? 'Mistral Vibe'
+              : 'Mistral Vibe (API)'),
+        npm: '@ai-sdk/openai-compatible',
+        api: baseUrl,
+        models: was.models ?? cloneStaticModels(),
+      }
+    },
+
+    auth: {
+      provider: providerId,
+
+      methods: [
+        {
+          type: 'oauth',
+          label: 'Sign in with Mistral (browser)',
+          authorize: async (_inputs, { signal } = {}) => {
+            let started
+            try {
+              started = await startSignIn(signInCtx, signal)
+            } catch (error) {
+              log('error', error?.message ?? String(error))
+              throw error
+            }
+            log('info', `sign-in started process=${started.process_id}`)
+            return {
+              url: started.sign_in_url,
+              instructions: 'Sign in to your Mistral account on the page that opens. The sign-in finishes here by itself.',
+              method: 'auto',
+              callback: async (_code, { signal: callbackSignal } = {}) => {
+                const active = callbackSignal ?? (signal?.aborted ? undefined : signal)
+                const deadline = Date.parse(started.expires_at) || Date.now() + SIGN_IN_TTL_MS
+                let rateWait = 0
+                let rate429 = 0
+                let pollFailures = 0
+                let loggedPending = false
+
+                for (;;) {
+                  if (Date.now() > deadline) {
+                    log('warn', `sign-in timed out process=${started.process_id}`)
+                    return { type: 'failed', error: 'The sign-in timed out; start it again' }
                   }
-                  const wait = Math.min(pollEveryMs() * Math.min(pollFailures, 4), RATE_LIMIT_MAX_WAIT_MS)
-                  const remaining = deadline - Date.now()
-                  if (remaining <= 0) return { type: "failed", error: `Sign-in poll failed: ${e?.message ?? e}` }
-                  await sleep(Math.min(wait, remaining), s)
-                  continue
-                }
 
-                if (r?.status === "rate_limited") {
-                  rate429Count++
-                  rateWait = rateLimitWaitMs(r.response, rateWait, pollEveryMs())
-                  const remaining = deadline - Date.now()
-                  const sleepMs = Math.min(rateWait, Math.max(0, remaining))
-                  log("warn", `sign-in poll 429 (${rate429Count}/${POLL_429_MAX_ATTEMPTS}) wait=${sleepMs}ms${r.cfRay ? ` cf-ray=${r.cfRay}` : ""}${r.detail ? ` detail=${r.detail}` : ""}`)
-                  if (rate429Count >= POLL_429_MAX_ATTEMPTS) {
-                    return {
-                      type: "failed",
-                      error: `Sign-in poll rate-limited (429${r.detail ? `: ${r.detail}` : ""}): switch proxy node or wait before retrying`,
+                  let result
+                  try {
+                    result = await pollSignIn(signInCtx, started.poll_url, active)
+                  } catch (error) {
+                    if (active?.aborted) throw error
+                    pollFailures += 1
+                    log('warn', `sign-in poll error (${pollFailures}) status=${error?.status ?? 'net'}: ${error?.message ?? error}`)
+                    if (Date.now() > deadline) return { type: 'failed', error: `Sign-in poll failed: ${error?.message ?? error}` }
+                    if (error?.status >= 400 && error?.status < 500 && error?.status !== 408 && pollFailures >= 3) {
+                      return { type: 'failed', error: `Sign-in poll failed: ${error?.message ?? error}` }
+                    }
+                    const wait = Math.min(signInCtx.pollEveryMs * Math.min(pollFailures, 4), RATE_LIMIT_MAX_WAIT_MS)
+                    const remaining = deadline - Date.now()
+                    if (remaining <= 0) return { type: 'failed', error: `Sign-in poll failed: ${error?.message ?? error}` }
+                    await sleep(Math.min(wait, remaining), active)
+                    continue
+                  }
+
+                  if (result?.status === 'rate_limited') {
+                    rate429 += 1
+                    rateWait = rateLimitWaitMs(result.response, rateWait, signInCtx.pollEveryMs)
+                    const remaining = deadline - Date.now()
+                    const waitMs = Math.min(rateWait, Math.max(0, remaining))
+                    log('warn', `sign-in poll 429 (${rate429}/${POLL_429_MAX_ATTEMPTS}) wait=${waitMs}ms${result.cfRay ? ` cf-ray=${result.cfRay}` : ''}${result.detail ? ` detail=${result.detail}` : ''}`)
+                    if (rate429 >= POLL_429_MAX_ATTEMPTS) {
+                      return {
+                        type: 'failed',
+                        error: `Sign-in poll rate-limited (429${result.detail ? `: ${result.detail}` : ''}): switch proxy node or wait before retrying`,
+                      }
+                    }
+                    if (remaining <= 0) return { type: 'failed', error: 'The sign-in timed out; start it again' }
+                    await sleep(waitMs, active)
+                    continue
+                  }
+
+                  rateWait = 0
+                  rate429 = 0
+                  pollFailures = 0
+
+                  if (result?.status === 'completed') {
+                    if (!result.exchange_token) {
+                      return { type: 'failed', error: 'Mistral sign-in completed without exchange token' }
+                    }
+                    log('info', `sign-in poll completed process=${started.process_id}; exchanging token`)
+                    try {
+                      const key = await exchangeSignIn(
+                        signInCtx,
+                        started.process_id,
+                        result.exchange_token,
+                        started.code_verifier,
+                        active,
+                        deadline,
+                        log,
+                      )
+                      const who = await whoamiOf(signInCtx, key).catch(() => null)
+                      log('info', `sign-in succeeded process=${started.process_id} plan=${who?.plan_name ?? 'unknown'}`)
+                      const out = {
+                        type: 'success',
+                        key,
+                        metadata: { plan: who?.plan_name, vibeEntitlement: who?.has_paid_vibe_entitlement },
+                      }
+                      if (who?.customer_id != null) out.accountId = String(who.customer_id)
+                      return out
+                    } catch (error) {
+                      if (active?.aborted) throw error
+                      log('error', `sign-in exchange failed process=${started.process_id}: ${error?.message ?? error}`)
+                      return { type: 'failed', error: `Sign-in exchange failed: ${error?.message ?? error}` }
                     }
                   }
-                  if (remaining <= 0) return { type: "failed", error: "The sign-in timed out; start it again" }
-                  await sleep(sleepMs, s)
-                  continue
-                }
 
-                rateWait = 0
-                rate429Count = 0
-                pollFailures = 0
-
-                if (r?.status === "completed") {
-                  if (!r.exchange_token) return { type: "failed", error: "Mistral sign-in completed without exchange token" }
-                  log("info", `sign-in poll completed process=${p.process_id}; exchanging token`)
-                  try {
-                    const key = await exchangeSignIn(p.process_id, r.exchange_token, p.code_verifier, s, deadline, log)
-                    const who = await whoami(key).catch(() => null)
-                    log("info", `sign-in succeeded process=${p.process_id} plan=${who?.plan_name ?? "unknown"}`)
-                    const out = { type: "success", key, metadata: { plan: who?.plan_name, vibeEntitlement: who?.has_paid_vibe_entitlement } }
-                    if (who?.customer_id != null) out.accountId = String(who.customer_id)
-                    return out
-                  } catch (e) {
-                    if (s?.aborted) throw e
-                    log("error", `sign-in exchange failed process=${p.process_id}: ${e?.message ?? e}`)
-                    return { type: "failed", error: `Sign-in exchange failed: ${e?.message ?? e}` }
+                  if (result?.status === 'expired') {
+                    log('warn', `sign-in expired process=${started.process_id}`)
+                    return { type: 'failed', error: 'The sign-in expired; start it again' }
                   }
-                }
-                if (r?.status === "expired") {
-                  log("warn", `sign-in expired process=${p.process_id}`)
-                  return { type: "failed", error: "The sign-in expired; start it again" }
-                }
-                if (r?.status === "denied") {
-                  log("warn", `sign-in denied process=${p.process_id}`)
-                  return { type: "failed", error: r.message || "The sign-in was denied" }
-                }
-                if (r?.status === "error") {
-                  log("warn", `sign-in error process=${p.process_id}: ${r.message ?? "unknown"}`)
-                  return { type: "failed", error: r.message || "The sign-in failed" }
-                }
-                if (!loggedPending) {
-                  loggedPending = true
-                  log("info", `sign-in waiting for browser authorization process=${p.process_id}`)
-                }
+                  if (result?.status === 'denied') {
+                    log('warn', `sign-in denied process=${started.process_id}`)
+                    return { type: 'failed', error: result.message || 'The sign-in was denied' }
+                  }
+                  if (result?.status === 'error') {
+                    log('warn', `sign-in error process=${started.process_id}: ${result.message ?? 'unknown'}`)
+                    return { type: 'failed', error: result.message || 'The sign-in failed' }
+                  }
+                  if (!loggedPending) {
+                    loggedPending = true
+                    log('info', `sign-in waiting for browser authorization process=${started.process_id}`)
+                  }
 
-                const remaining = deadline - Date.now()
-                if (remaining <= 0) return { type: "failed", error: "The sign-in timed out; start it again" }
-                await sleep(Math.min(pollEveryMs(), remaining), s)
-              }
-            },
-          }
+                  const remaining = deadline - Date.now()
+                  if (remaining <= 0) return { type: 'failed', error: 'The sign-in timed out; start it again' }
+                  await sleep(Math.min(signInCtx.pollEveryMs, remaining), active)
+                }
+              },
+            }
+          },
         },
+        {
+          type: 'api',
+          label: 'Vibe API key',
+          placeholder: 'key made in console.mistral.ai under Code > Vibe Code CLI',
+        },
+      ],
+
+      async usage(getAuth) {
+        const key = keyOf(await getAuth())
+        if (!key) return { error: 'Not signed in', windows: [] }
+        try {
+          const info = await keyInfoOf(key)
+          const billing = await fetchBilling(key, {
+            baseUrl,
+            fetch: httpFetch,
+            userAgent: options.userAgent,
+            timeoutMs: options.billingTimeoutMs,
+          })
+          return usageFromBilling(billing, info)
+        } catch (error) {
+          return { error: `Mistral billing read failed: ${error?.message ?? error}`, windows: [] }
+        }
       },
-      {
-        type: "api",
-        label: "Vibe Code API key",
-        placeholder: "key made in console.mistral.ai under Code > Vibe Code CLI",
+
+      async loader(getAuth) {
+        const auth = await getAuth()
+        const key = keyOf(auth)
+        if (!key) return {}
+        if (engine === 'acp') {
+          const directFetch = createPluginFetch({ key, options, transport })
+          return {
+            baseURL: baseUrl,
+            apiKey: key,
+            fetch: createAcpFetch({ bridge: acpFor(key), fallback: directFetch }),
+          }
+        }
+        return {
+          baseURL: baseUrl,
+          apiKey: key,
+          // the fetch below re-signs each request, so a rotated key or a
+          // header the SDK added can never win over the account's own
+          fetch: createPluginFetch({ key, options, transport }),
+        }
       },
-    ],
-  },
-  provider: {
-    id: ID,
-    async models(provider, { auth } = {}) {
-      const key = keyOf(auth)
-      if (!key) return provider?.models ?? {}
-      const got = await listModels(key).catch(() => null)
-      return got && Object.keys(got).length ? got : (provider?.models ?? {})
     },
-  },
+
+    provider: {
+      id: providerId,
+      async models(provider, { auth } = {}) {
+        const key = keyOf(auth)
+        if (!key) return provider?.models ?? cloneStaticModels()
+        const info = await keyInfoOf(key)
+        return loadModels({ key, keyType: info.keyType, options: modelOptions() })
+      },
+    },
+
+    async 'chat.headers'(chatInput, output) {
+      const providerID = chatInput?.model?.providerID
+      if (![providerId, `${providerId}-plugin`].includes(providerID)) return
+      if (!chatInput?.sessionID) return
+      output.headers['x-affinity'] = chatInput.sessionID
+      output.headers['x-session-id'] = chatInput.sessionID
+    },
   }
 }
+
+export default { id: PROVIDER, server }
 
 // for tests
 export const _internal = {
   startSignIn,
   pollSignIn,
   exchangeSignIn,
-  whoami,
-  listModels,
-  readUsage,
-  keyOf,
-  priceOf,
   rateLimitWaitMs,
-  userAgent,
-  DOCS_PRICES,
-  mistralBody,
-  THINKING_FIELDS,
-  ID,
-  apiBase,
-  consoleApi,
+  keyOf,
+  createAcpFetch,
+  STATIC_VIBE_MODELS,
 }

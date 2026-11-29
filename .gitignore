@@ -1,3 +1,7 @@
 node_modules/
-bun.lock
-.dashboard/
+billing-probe-*.json
+1201-billing*.json
+plugin-list*.json
+*.log
+.tmp-shot*.png
+.tmp-probe.txt
