@@ -182,6 +182,13 @@ with an explanatory note into the same warm child — the process and the prefix
 cache both stay hot. Replays above 1 MiB fail loudly with 413 REPLAY_OVERFLOW
 instead of silently truncating the transcript.
 
+Since v0.1.5, two remaining edges are closed: when the warm child itself runs
+out of context (upstream CONTEXT_WINDOW / -31004), the bridge rebuilds a clean
+child instead of retrying on a full session; and a single message that does not
+fit the 1 MiB prompt budget on the incremental path is refused with 413
+REPLAY_OVERFLOW too — the same policy as the replay path, no more silent
+truncation.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -192,7 +199,7 @@ instead of silently truncating the transcript.
 | 403 on `/billing/budget` | expected without the org-usage permission; the card shows the plan only |
 | 429 | Magpie's own retry semantics apply; the plugin invents no cooldown |
 | 499 / session interruptions | the client canceled the call or hit its own timeout (most cancels arrive in <200ms per the gateway log; the upstream never sees a reason); since v0.1.3 the ACP child stays warm and retries resume on the same session |
-| 413 REPLAY_OVERFLOW | the compacted history exceeds the 1 MiB replay budget; compact further on the client side and retry — the child and cache stay warm |
+| 413 REPLAY_OVERFLOW | the compacted history exceeds the 1 MiB replay budget, or a single message on the incremental path does not fit the 1 MiB prompt budget; compact/trim further on the client side and retry — the child and cache stay warm |
 | Timeouts | raise `firstOutputMs` / `idleMs` and check the proxy is reachable; a timeout before any byte is `TRANSPORT_TIMEOUT_FIRST_OUTPUT`, a stalled stream `TRANSPORT_TIMEOUT_IDLE` |
 | Proxy ignored | check the `proxy: <source> <url>` log line — only `option` / `environment` / `windows` (plus `system` for a forced probe) count as a hit; a PAC-only system proxy is not parsed and goes direct, so set `proxyUrl` when unsure. On Node, `undici` is still required |
 | Stale quota card | GUI cache; reopen the settings page or restart the Magpie plugin host |

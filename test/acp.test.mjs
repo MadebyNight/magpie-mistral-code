@@ -145,6 +145,84 @@ test('ACP refuses an oversized replay with 413 and keeps the child warm', async 
   }
 })
 
+test('CONTEXT_WINDOW tears down the warm child so a retry cold-rebuilds', async () => {
+  const acp = bridge()
+  try {
+    const warm = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'ctx-1',
+      payload: payload({ messages: [{ role: 'user', content: 'warm up' }] }),
+    }))
+    assert.equal(warm.status, 200)
+    assert.match(await warm.text(), /ok:turn=1/)
+
+    await assert.rejects(
+      acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'ctx-1',
+        payload: payload({ messages: [{ role: 'user', content: 'TRIGGER_CONTEXT_WINDOW' }] }),
+      })),
+      (error) => error?.status === 400 && error?.code === 'CONTEXT_WINDOW',
+    )
+    assert.equal(acp.stats.live, 0)
+
+    const retry = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'ctx-1',
+      payload: payload({
+        messages: [
+          { role: 'user', content: 'warm up' },
+          { role: 'user', content: 'after the context window error' },
+        ],
+      }),
+    }))
+    assert.equal(retry.status, 200)
+    assert.match(await retry.text(), /ok:turn=1/)
+    assert.equal(acp.stats.live, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
+
+test('the incremental path refuses oversized single messages with 413', async () => {
+  const acp = bridge()
+  try {
+    const warm = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'overflow-2',
+      payload: payload({ messages: [{ role: 'user', content: 'warm up' }] }),
+    }))
+    assert.equal(warm.status, 200)
+    assert.match(await warm.text(), /ok:turn=1/)
+
+    await assert.rejects(
+      acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+        session: 'overflow-2',
+        payload: payload({
+          messages: [
+            { role: 'user', content: 'warm up' },
+            { role: 'user', content: 'x'.repeat(1024 * 1024 + 4096) },
+            { role: 'user', content: 'retry marker' },
+          ],
+        }),
+      })),
+      (error) => error?.status === 413 && error?.code === 'REPLAY_OVERFLOW',
+    )
+    assert.equal(acp.stats.live, 1)
+
+    const retry = await acp.fetch('https://api.mistral.ai/v1/chat/completions', request({
+      session: 'overflow-2',
+      payload: payload({
+        messages: [
+          { role: 'user', content: 'warm up' },
+          { role: 'user', content: 'after overflow' },
+        ],
+      }),
+    }))
+    assert.equal(retry.status, 200)
+    assert.match(await retry.text(), /ok:turn=2/)
+    assert.equal(acp.stats.live, 1)
+  } finally {
+    await acp.dispose()
+  }
+})
+
 test('ACP parks a client tool call and resumes with its result', async () => {
   const acp = bridge({ relayAfterMs: 30_000 })
   try {

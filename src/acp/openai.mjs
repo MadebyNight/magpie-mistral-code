@@ -252,11 +252,10 @@ export function toPromptBlocks(messages, { supportsImages = true, maxBytes = MAX
   for (const message of messages) {
     const rendered = renderMessage(message)
     if (rendered) {
-      const text = truncateUtf8(rendered, Math.max(0, maxBytes - used))
-      if (text) {
-        blocks.push({ type: 'text', text })
-        used += Buffer.byteLength(text, 'utf8')
-      }
+      const bytes = Buffer.byteLength(rendered, 'utf8')
+      if (bytes > maxBytes - used) throw replayOverflowError('input', maxBytes)
+      blocks.push({ type: 'text', text: rendered })
+      used += bytes
     }
     if (supportsImages && message?.role === 'user') {
       for (const image of imageParts(message.content)) {
@@ -266,15 +265,6 @@ export function toPromptBlocks(messages, { supportsImages = true, maxBytes = MAX
   }
   if (blocks.length === 0) blocks.push({ type: 'text', text: `<user>\n${EMPTY_INPUT}\n</user>` })
   return blocks
-}
-
-function truncateUtf8(text, maxBytes) {
-  const value = String(text ?? '')
-  const bytes = Buffer.from(value, 'utf8')
-  if (bytes.length <= maxBytes) return value
-  let end = Math.max(0, Math.min(value.length, Math.floor(maxBytes / 3)))
-  while (end > 0 && Buffer.byteLength(value.slice(0, end), 'utf8') > maxBytes) end -= 1
-  return `${value.slice(0, end)}\n\n[truncated by Magpie ACP bridge]`
 }
 
 export function sse(value) {

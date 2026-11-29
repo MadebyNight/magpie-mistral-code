@@ -599,7 +599,6 @@ export class AcpBridge {
       case 'QUOTA':
       case 'AUTH':
       case 'AUTH_OR_QUOTA':
-      case 'CONTEXT_WINDOW':
       case 'REFUSAL':
       case 'EMPTY_RESPONSE':
       case 'MAX_SESSIONS':
