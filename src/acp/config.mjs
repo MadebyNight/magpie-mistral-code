@@ -106,6 +106,7 @@ export function prepareVibeHome({
   mkdirSync(vibeHome, { recursive: true, mode: 0o700 })
   mkdirSync(join(vibeHome, 'prompts'), { recursive: true })
   mkdirSync(join(vibeHome, 'agents'), { recursive: true })
+  mkdirSync(sessionsDir, { recursive: true, mode: 0o700 })
 
   for (const name of ['model_catalog_cache.json', 'whoami_cache.json', 'managed_config_cache.json']) {
     const from = join(sourceHome, name)
@@ -237,7 +238,10 @@ export function buildChildEnv({ vibeHome, apiKey, proxyUrl, noProxy, base = proc
   // environment or the Windows settings before it falls back to direct.
   // the tests inject probe so the child env never reads the real registry
   const resolved = resolveProxy(proxyUrl, { noProxy, env: base, probe })
-  for (const key of PROXY_VARS) delete env[key]
+  // The child (Python httpx) reads both cases; an inherited lowercase
+  // no_proxy would survive the NO_PROXY rewrite below.
+  const inheritedNoProxy = [env.NO_PROXY, env.no_proxy]
+  for (const key of [...PROXY_VARS, 'NO_PROXY', 'no_proxy']) delete env[key]
   if (resolved.proxy) {
     env.HTTP_PROXY = resolved.proxy
     env.HTTPS_PROXY = resolved.proxy
@@ -245,7 +249,7 @@ export function buildChildEnv({ vibeHome, apiKey, proxyUrl, noProxy, base = proc
   }
   env.NO_PROXY = [
     ...new Set(
-      [env.NO_PROXY, noProxy, resolved.bypass.join(','), LOOPBACK_NO_PROXY]
+      [...inheritedNoProxy, noProxy, resolved.bypass.join(','), LOOPBACK_NO_PROXY]
         .flatMap((item) => parseNoProxy(item)),
     ),
   ].join(',')

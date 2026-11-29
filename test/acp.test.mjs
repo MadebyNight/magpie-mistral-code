@@ -336,6 +336,20 @@ test('buildChildEnv stays direct when the option says none', () => {
   assert.ok(bypass.includes('127.0.0.1'), env.NO_PROXY)
 })
 
+test('buildChildEnv scrubs a lowercase no_proxy instead of leaking it to the child', () => {
+  const env = buildChildEnv({
+    vibeHome: join(tmpdir(), 'magpie-acp-proxy-lowercase'),
+    apiKey: 'test-key',
+    proxyUrl: 'http://127.0.0.1:1080',
+    base: { http_proxy: 'http://127.0.0.1:7890', no_proxy: 'intranet.example' },
+  })
+  assert.equal(env.no_proxy, undefined, 'lowercase no_proxy must not survive')
+  assert.equal(env.http_proxy, undefined, 'lowercase http_proxy must not survive')
+  const bypass = env.NO_PROXY.split(',')
+  assert.ok(bypass.includes('intranet.example'), env.NO_PROXY)
+  for (const host of ['localhost', '127.0.0.1', '::1']) assert.ok(bypass.includes(host), env.NO_PROXY)
+})
+
 test('prepareVibeHome pins the session storage root for prefix-cache hits', () => {
   const sessions = join(tmpdir(), 'magpie-acp-prepare-sessions')
   const first = join(tmpdir(), 'magpie-acp-prepare-a')
@@ -371,7 +385,10 @@ test('bridges reuse a deterministic server name and storage root per key', () =>
   assert.equal(one.serverName, two.serverName)
   assert.notEqual(one.serverName, other.serverName)
   assert.match(one.serverName, /^magpie_[0-9a-f]{8}$/)
-  assert.equal(one.sessionsDir, join(tmpdir(), 'magpie-acp-test-sessions'))
+  assert.equal(
+    one.sessionsDir,
+    stableSessionsDir(one.apiKey, join(tmpdir(), 'magpie-acp-test-sessions')),
+  )
   const base = join(tmpdir(), 'magpie-acp-storage-base')
   assert.equal(stableSessionsDir('key-a', base), stableSessionsDir('key-a', base))
   assert.notEqual(stableSessionsDir('key-a', base), stableSessionsDir('key-b', base))

@@ -82,7 +82,7 @@ The provider is then named **Mistral Vibe (ACP · $300)**. The proxy follows the
 How the bridge works:
 
 - One `vibe-acp` child per conversation, each with an isolated temporary `VIBE_HOME` and its own `config.toml`. The session storage root is pinned per API key (default `~/.magpie-mistral-pool/<keyId>/sessions`, see the next bullet).
-- Prefix cache ([#1](https://github.com/zhuangzm/magpie-mistral-pool/issues/1)): `vibe-acp` embeds the plugin paths derived from the session storage root in the system prompt, so a random root rotates the prefix hash and misses Mistral's prompt cache on every new child. The plugin pins `save_dir` by key hash and derives the bridge's MCP server name the same way, keeping both identical across children; set `options.sessionsDir` to use your own directory (changing it rotates the prefix once, as expected).
+- Prefix cache ([#1](https://github.com/zhuangzm/magpie-mistral-pool/issues/1)): `vibe-acp` embeds the plugin paths derived from the session storage root in the system prompt, so a random root rotates the prefix hash and misses Mistral's prompt cache on every new child. The plugin pins `save_dir` by key hash and derives the bridge's MCP server name the same way, keeping both identical across children; set `options.sessionsDir` to use your own location — it acts as a base directory and the actual root is derived per key as `<base>/<keyId>/sessions`, so multiple accounts never share it (changing it rotates the prefix once, as expected).
 - Magpie's tools are exposed through a loopback Streamable-HTTP MCP server. Tool calls return to Magpie as normal OpenAI `tool_calls`; the next `role: tool` message is fed back into the same ACP session.
 - Built-in Vibe tools (for example `bash`) are rejected. Only `run_typescript`, `search_tool_functions` and the session's own MCP tools are allowed.
 - If a tool takes longer than `relayAfterMs`, the bridge answers with a `[MAGPIE_RELAY]` notice and exposes `magpie_await_result`, so the model waits instead of re-running the tool.
@@ -102,7 +102,7 @@ How the bridge works:
 | `maxBridges` | 4 | per-key bridge instances; idle ones are reclaimed LRU |
 | `relayAfterMs` | 45000 | when a tool call turns into a relay notice |
 | `sessionTtlMs` | 600000 | idle session expiry |
-| `sessionsDir` | derived from the key hash | ACP session storage root (`~/.magpie-mistral-pool/<keyId>/sessions`); it determines the plugin paths inside the system prompt, so keep it stable |
+| `sessionsDir` | derived from the key hash | ACP session storage base directory; the actual root is derived per key as `<base>/<keyId>/sessions` (default `~/.magpie-mistral-pool/<keyId>/sessions`); it determines the plugin paths inside the system prompt, so keep it stable |
 | `firstOutputMs` | 720000 | first-byte budget |
 | `idleMs` | 300000 | idle budget between stream chunks |
 | `includeApiSurface` | `false` | also expose `codestral` / `ministral` / `pixtral` |

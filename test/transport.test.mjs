@@ -7,6 +7,27 @@ import { createTransport } from '../src/transport.mjs'
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
+const PROXY_ENV_KEYS = [
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY',
+  'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
+]
+
+// A developer machine often exports a proxy (Clash, etc). Tests that care
+// about the lookup must start from a clean slate and put everything back,
+// including variables they never touched themselves.
+async function withCleanProxyEnv(run) {
+  const saved = new Map(PROXY_ENV_KEYS.map((key) => [key, process.env[key]]))
+  for (const key of PROXY_ENV_KEYS) delete process.env[key]
+  try {
+    return await run()
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
 test('first-output timeout fires before any header arrives', async () => {
   const transport = createTransport({
     firstOutputMs: 25,
@@ -179,8 +200,10 @@ test('undici agents disable their own 300s timeouts so 720s can be spent', async
 
   // The probe keeps the Windows registry out of the picture: a machine with
   // WinINET switched on must not turn this into a ProxyAgent test.
-  const transport = createTransport({ undiciLoader, proxyProbe: () => undefined })
-  assert.equal(await (await transport.fetch('http://mock', {})).text(), 'ok')
+  await withCleanProxyEnv(async () => {
+    const transport = createTransport({ undiciLoader, proxyProbe: () => undefined })
+    assert.equal(await (await transport.fetch('http://mock', {})).text(), 'ok')
+  })
   assert.equal(seen[0].kind, 'agent')
   assert.equal(seen[0].options.headersTimeout, 0)
   assert.equal(seen[0].options.bodyTimeout, 0)
@@ -203,13 +226,11 @@ test('an HTTPS_PROXY in the environment selects a ProxyAgent', async () => {
 
   // No NODE_USE_ENV_PROXY gate any more, and a non-default port on purpose so
   // the assertion proves the value is read instead of assumed.
-  process.env.HTTPS_PROXY = 'http://127.0.0.1:7891'
-  try {
+  await withCleanProxyEnv(async () => {
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:7891'
     const transport = createTransport({ undiciLoader, proxyProbe: () => undefined })
     await transport.fetch('http://mock', {})
-  } finally {
-    delete process.env.HTTPS_PROXY
-  }
+  })
   assert.equal(seen[0].kind, 'proxy')
   assert.equal(seen[0].options.uri, 'http://127.0.0.1:7891')
   assert.equal(seen[0].options.headersTimeout, 0)
@@ -250,8 +271,8 @@ test('a pre-resolved direct choice is not re-read from the environment', async (
   // proxyUrl: "none" becomes {proxy: undefined} in the plugin, and that
   // decision must survive: neither HTTPS_PROXY nor the system settings may
   // switch the proxy back on behind the user's back.
-  process.env.HTTPS_PROXY = 'http://127.0.0.1:7893'
-  try {
+  await withCleanProxyEnv(async () => {
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:7893'
     const transport = createTransport({
       resolvedProxy: { proxy: undefined, bypass: [] },
       undiciLoader,
@@ -259,9 +280,7 @@ test('a pre-resolved direct choice is not re-read from the environment', async (
       logger: (level, message) => logs.push(`${level}: ${message}`),
     })
     assert.equal(await (await transport.fetch('http://api.mock/api/vibe/whoami', {})).text(), 'ok')
-  } finally {
-    delete process.env.HTTPS_PROXY
-  }
+  })
 
   assert.equal(seen.length, 1)
   assert.equal(seen[0].kind, 'agent')
@@ -283,8 +302,8 @@ test('a pre-resolved proxy reaches the ProxyAgent without a second lookup', asyn
   const undiciLoader = async () => ({ Agent, ProxyAgent, fetch: async () => new Response('ok') })
   let probed = 0
 
-  process.env.HTTPS_PROXY = 'http://127.0.0.1:7895'
-  try {
+  await withCleanProxyEnv(async () => {
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:7895'
     const transport = createTransport({
       resolvedProxy: { proxy: 'http://127.0.0.1:7896', bypass: ['bypass.example'] },
       undiciLoader,
@@ -295,9 +314,7 @@ test('a pre-resolved proxy reaches the ProxyAgent without a second lookup', asyn
     })
     await transport.fetch('http://api.mock/v1/chat/completions', { method: 'POST', body: '{}' })
     await transport.fetch('http://bypass.example/v1/chat/completions', { method: 'POST', body: '{}' })
-  } finally {
-    delete process.env.HTTPS_PROXY
-  }
+  })
 
   assert.equal(probed, 0)
   assert.deepEqual(seen.map((entry) => entry.kind), ['proxy', 'agent'])

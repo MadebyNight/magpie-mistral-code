@@ -268,7 +268,7 @@ export class AcpBridge {
     // prompt prefix and miss Mistral's prefix cache on every new session.
     const keyId = createHash('sha256').update(String(apiKey ?? '')).digest('hex')
     this.serverName = `magpie_${keyId.slice(0, 8)}`
-    this.sessionsDir = String(options.sessionsDir || '').trim() || stableSessionsDir(apiKey)
+    this.sessionsDir = stableSessionsDir(apiKey, String(options.sessionsDir || '').trim() || undefined)
     this.conversations = new Map()
     this.mutexes = new Map()
     this.activeRequests = 0
