@@ -144,8 +144,12 @@ export function prepareVibeHome({
     }
   }
 
+  // The environment wins over the option so an operator can force a surface
+  // without touching plugin settings; an unset (or blank) variable leaves the
+  // option, and its absence, in charge.
+  const envLocalTools = String(process.env.MAGPIE_VIBE_LOCAL_TOOLS ?? '').trim()
   const localTools = serverName
-    ? localVibeTools(requestedLocalTools ?? process.env.MAGPIE_VIBE_LOCAL_TOOLS)
+    ? localVibeTools(envLocalTools === '' ? requestedLocalTools : envLocalTools)
     : []
 
   const bridgePrompt = [

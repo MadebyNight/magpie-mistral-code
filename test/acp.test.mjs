@@ -94,6 +94,9 @@ test('prepareVibeHome keeps the CLI file and shell tools callable next to the br
     prepareVibeHome(session)
     assert.match(config(), /enabled_tools = \["magpie_deadbeef_\*", "read_file", "bash"\]/)
 
+    prepareVibeHome({ ...session, localTools: 'write_file,edit' })
+    assert.match(config(), /enabled_tools = \["magpie_deadbeef_\*", "read_file", "bash"\]/)
+
     process.env.MAGPIE_VIBE_LOCAL_TOOLS = '0'
     prepareVibeHome(session)
     assert.match(config(), /enabled_tools = \["magpie_deadbeef_\*"\]\n/)
