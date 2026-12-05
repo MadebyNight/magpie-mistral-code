@@ -510,6 +510,7 @@ export class AcpBridge {
       model,
       effort,
       serverName,
+      localTools: this.options.localTools,
       sessionsDir: this.sessionsDir,
       baseUrl: this.options.baseUrl,
       sourceHome: this.options.sourceVibeHome,
